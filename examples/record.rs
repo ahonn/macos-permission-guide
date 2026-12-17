@@ -7,6 +7,8 @@
 //! Window titles need Screen Recording, so they are not read: the lines show
 //! only what the guide itself can see. With `RECORD_SHOTS` set to a folder,
 //! it also saves a screenshot at each change, named by the elapsed time.
+//! With `RECORD_IGNORE` set to the host app's name, the host's own windows,
+//! such as the card, are left out.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -34,7 +36,7 @@ fn main() {
         entry.get(key)?.downcast_ref::<CFNumber>()?.as_i64()
     }
 
-    fn snapshot() -> Vec<String> {
+    fn snapshot(ignore: Option<&str>) -> Vec<String> {
         let options =
             CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
         let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
@@ -54,9 +56,10 @@ fn main() {
                 .unwrap_or_default();
             let layer = number(&entry, unsafe { kCGWindowLayer }).unwrap_or(0);
             // Layer 25 holds the menu bar's status items, which change on
-            // their own; the card is Badgeify's own window.
-            let wanted = OWNERS.contains(&owner.as_str())
-                || (layer != 0 && layer != 25 && !owner.starts_with("Badgeify"));
+            // their own.
+            let ignored = ignore.is_some_and(|name| owner.starts_with(name));
+            let wanted =
+                OWNERS.contains(&owner.as_str()) || (layer != 0 && layer != 25 && !ignored);
             if !wanted || owner == "Window Server" {
                 continue;
             }
@@ -89,10 +92,11 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
     let shots = std::env::var("RECORD_SHOTS").ok();
+    let ignore = std::env::var("RECORD_IGNORE").ok();
     let start = Instant::now();
     let mut last = Vec::new();
     while start.elapsed() < Duration::from_secs(seconds) {
-        let now = snapshot();
+        let now = snapshot(ignore.as_deref());
         if now != last {
             let ms = start.elapsed().as_millis();
             println!("--- {ms}");

@@ -3,7 +3,17 @@ name = "macos-permission-guide"
 version = "0.1.0"
 description = "Guides the user through a macOS privacy grant with a card that follows System Settings."
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/ahonn/macos-permission-guide"
+readme = "README.md"
+keywords = ["macos", "permission", "accessibility", "tcc", "onboarding"]
+categories = ["os::macos-apis", "gui"]
+# Not on crates.io until the API settles. Depend on it through git.
 publish = false
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [dependencies]
 
@@ -46,7 +56,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSRunningApplication",
   "NSScreen",
   "NSStackView",
-  "NSSwitch",
   "NSText",
   "NSTextField",
   "NSUserInterfaceLayout",
