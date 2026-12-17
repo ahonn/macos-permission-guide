@@ -6,6 +6,7 @@ mod guide;
 mod labels;
 mod pointer;
 pub mod settings;
+mod tray;
 pub mod trust;
 mod windows;
 

@@ -1,17 +1,13 @@
-//! Finds and opens System Settings, the agents that ask for the password or
-//! Touch ID on its behalf, and the dialog that asking for access shows
-//! before macOS 27.3.
+//! Finds and opens System Settings, and the agents that ask for the password
+//! or Touch ID on its behalf.
 
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::{thread, time::Duration};
 
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSString, NSURL};
 
 use super::windows;
-use crate::{geometry::Rect, pane::Pane};
+use crate::pane::Pane;
 
 pub const BUNDLE_ID: &str = "com.apple.systempreferences";
 /// The extension that draws Privacy & Security, including the + menu of its
@@ -22,12 +18,6 @@ const AUTH_AGENT_BUNDLE_IDS: [&str; 2] = [
     "com.apple.SecurityAgent",
     "com.apple.LocalAuthentication.UIAgent",
 ];
-/// The agent that shows "… would like to control this Mac" before macOS
-/// 27.3, with a button that opens System Settings. On macOS 27.3 it ships in
-/// UniversalAccess.framework.
-const ACCESS_DIALOG_BUNDLE_ID: &str = "com.apple.accessibility.universalAccessAuthWarn";
-/// How often [`wait_for_access_dialog`] looks for the dialog.
-const ACCESS_DIALOG_POLL: Duration = Duration::from_millis(100);
 /// System Settings that was not running restores the pane it showed last
 /// and may ignore the link it was opened with, so the link is opened again
 /// after these delays.
@@ -70,43 +60,6 @@ pub(super) fn auth_prompt_among(on_screen: &[windows::OwnedWindow]) -> bool {
         .flat_map(|id| pids(id))
         .collect();
     !agents.is_empty() && on_screen.iter().any(|window| agents.contains(&window.pid))
-}
-
-/// The dialog that asking for access shows before macOS 27.3, if one of
-/// `on_screen` is it: its agent's process and the dialog's frame.
-pub(super) fn access_dialog_among(on_screen: &[windows::OwnedWindow]) -> Option<(i32, Rect)> {
-    let agents = pids(ACCESS_DIALOG_BUNDLE_ID);
-    on_screen
-        .iter()
-        .filter(|window| agents.contains(&window.pid))
-        .max_by(|a, b| a.info.bounds.area().total_cmp(&b.info.bounds.area()))
-        .map(|window| (window.pid, window.info.bounds))
-}
-
-/// Waits up to `timeout` for the dialog that asking for access shows before
-/// macOS 27.3. Returns whether it appeared. macOS shows the dialog only while
-/// the app is not in the list yet, so a host that just asked can tell from
-/// this whether it must open the list itself.
-pub fn wait_for_access_dialog(timeout: Duration) -> bool {
-    let start = Instant::now();
-    loop {
-        if access_dialog_among(&windows::on_screen()).is_some() {
-            return true;
-        }
-        if start.elapsed() >= timeout {
-            return false;
-        }
-        thread::sleep(ACCESS_DIALOG_POLL);
-    }
-}
-
-/// Brings the app of process `pid` to the front. The access dialog can open
-/// behind the windows of the app that asked.
-pub(super) fn bring_forward(pid: i32) {
-    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        #[allow(deprecated)]
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
-    }
 }
 
 /// Whether the frontmost app is this process.

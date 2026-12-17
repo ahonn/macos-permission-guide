@@ -13,11 +13,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSApplication, NSBackingStoreType, NSBox,
-    NSBoxType, NSColor, NSControlSize, NSControlStateValueOn, NSFloatingWindowLevel, NSFont,
-    NSFontAttributeName, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
-    NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation,
-    NSPanel, NSStackView, NSSwitch, NSTextField, NSTitlePosition, NSUserInterfaceLayoutOrientation,
-    NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSBoxType, NSColor, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSPanel, NSStackView, NSTextField,
+    NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -55,9 +55,6 @@ pub enum Cue {
     /// Room for the tail of an arrow at the control, for a card right next
     /// to it. [`super::pointer`] draws the arrow; see [`Card::arrow_tail`].
     Arrow,
-    /// A small switch that is on, drawn with AppKit's own control, for a
-    /// card too far from the switch to point at it.
-    Switch,
 }
 
 pub struct StepContent {
@@ -206,13 +203,6 @@ impl Card {
                 let slot = NSView::new(mtm);
                 fix_size(&slot, ARROW_SLOT_WIDTH, 1.0);
                 (slot, ARROW_SLOT_WIDTH)
-            }
-            Cue::Switch => {
-                let switch = NSSwitch::new(mtm);
-                switch.setControlSize(NSControlSize::Small);
-                switch.setState(NSControlStateValueOn);
-                let width = switch.fittingSize().width;
-                (as_view(&switch), width)
             }
         });
         self.has_tail.set(matches!(step.cue, Some(Cue::Arrow)));
@@ -392,7 +382,12 @@ fn warning(mtm: MainThreadMarker, text: &str, width: f64) -> Retained<NSStackVie
 }
 
 /// An SF Symbol at `size` points, tinted `color`.
-fn symbol(mtm: MainThreadMarker, name: &str, size: f64, color: &NSColor) -> Retained<NSImageView> {
+pub(super) fn symbol(
+    mtm: MainThreadMarker,
+    name: &str,
+    size: f64,
+    color: &NSColor,
+) -> Retained<NSImageView> {
     let view = NSImageView::new(mtm);
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(name),
@@ -412,7 +407,7 @@ pub(super) fn reduce_motion() -> bool {
 }
 
 /// Runs `changes` in an ease-out animation of `seconds`.
-fn animate(seconds: f64, changes: impl Fn() + 'static) {
+pub(super) fn animate(seconds: f64, changes: impl Fn() + 'static) {
     let block = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
         // SAFETY: AppKit passes the current animation context.
         let context = unsafe { context.as_ref() };
@@ -426,7 +421,7 @@ fn animate(seconds: f64, changes: impl Fn() + 'static) {
 }
 
 /// A rounded background behind `content`, drawn like System Settings' window.
-fn background(mtm: MainThreadMarker, content: &NSStackView) -> Retained<NSView> {
+pub(super) fn background(mtm: MainThreadMarker, content: &NSStackView) -> Retained<NSView> {
     let window = filled_box(mtm, &NSColor::windowBackgroundColor(), CORNER_RADIUS);
     window.setBorderWidth(0.5);
     window.setBorderColor(&NSColor::separatorColor());
@@ -449,7 +444,7 @@ fn pin(view: &NSView, to: &NSView) {
         .setActive(true);
 }
 
-fn vertical_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+pub(super) fn vertical_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
     let stack = NSStackView::new(mtm);
     stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
     stack.setAlignment(NSLayoutAttribute::Leading);
@@ -457,7 +452,7 @@ fn vertical_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> 
     stack
 }
 
-fn horizontal_stack(
+pub(super) fn horizontal_stack(
     mtm: MainThreadMarker,
     views: &[&NSView],
     spacing: f64,
@@ -472,13 +467,13 @@ fn horizontal_stack(
     stack
 }
 
-fn fix_width(view: &NSView, width: f64) {
+pub(super) fn fix_width(view: &NSView, width: f64) {
     view.widthAnchor()
         .constraintEqualToConstant(width)
         .setActive(true);
 }
 
-fn fix_size(view: &NSView, width: f64, height: f64) {
+pub(super) fn fix_size(view: &NSView, width: f64, height: f64) {
     fix_width(view, width);
     view.heightAnchor()
         .constraintEqualToConstant(height)
@@ -513,7 +508,7 @@ fn styled(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedSt
 
 /// The instruction: the host's words at regular weight, System Settings'
 /// labels at semibold.
-fn attributed(spans: &[Span]) -> Retained<NSAttributedString> {
+pub(super) fn attributed(spans: &[Span]) -> Retained<NSAttributedString> {
     let text = NSMutableAttributedString::new();
     let plain = NSFont::systemFontOfSize(13.0);
     let strong = unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) };
@@ -544,7 +539,7 @@ fn dots(mtm: MainThreadMarker, index: usize, count: usize) -> Retained<NSStackVi
     horizontal_stack(mtm, &views, 4.0)
 }
 
-fn filled_box(mtm: MainThreadMarker, color: &NSColor, radius: f64) -> Retained<NSBox> {
+pub(super) fn filled_box(mtm: MainThreadMarker, color: &NSColor, radius: f64) -> Retained<NSBox> {
     let filled = NSBox::new(mtm);
     filled.setBoxType(NSBoxType::Custom);
     filled.setTitlePosition(NSTitlePosition::NoTitle);
@@ -556,7 +551,7 @@ fn filled_box(mtm: MainThreadMarker, color: &NSColor, radius: f64) -> Retained<N
 }
 
 /// Puts `content` in `container`'s content view: centered, or filling it.
-fn embed(container: &NSBox, content: &NSView, centered: bool) {
+pub(super) fn embed(container: &NSBox, content: &NSView, centered: bool) {
     let Some(inside) = container.contentView() else {
         return;
     };
@@ -576,6 +571,6 @@ fn embed(container: &NSBox, content: &NSView, centered: bool) {
     }
 }
 
-fn as_view(view: &NSView) -> Retained<NSView> {
+pub(super) fn as_view(view: &NSView) -> Retained<NSView> {
     view.retain()
 }

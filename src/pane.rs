@@ -98,13 +98,6 @@ impl Pane {
             Pane::ProtectionOverride => false,
         }
     }
-
-    /// Whether asking for access shows a system dialog that leads the user to
-    /// the list. On macOS 27.3 the request only lists the app under
-    /// "Recently Requested" in the + menu.
-    pub fn request_shows_dialog(&self) -> bool {
-        !matches!(self, Pane::ProtectionOverride)
-    }
 }
 
 #[cfg(test)]
@@ -146,7 +139,7 @@ mod tests {
     fn protection_override_needs_the_plus_button() {
         let pane = Pane::ProtectionOverride;
         assert!(!pane.accepts_drop());
-        assert!(!pane.request_shows_dialog());
+        assert!(Pane::DeviceControl.accepts_drop());
         assert!(matches!(pane.deeplink(), Deeplink::Undocumented(_)));
     }
 }

@@ -21,10 +21,10 @@
 //! the guide counts clicks on the column of OKs instead. The click counter
 //! and the pointer's location need no permission to read.
 //!
-//! Before macOS 27.3 there are fewer windows to tell apart: the dialog that
-//! asking for access shows, System Settings' window with the switch, and the
-//! password or Touch ID prompt. None of these lists has been measured, so the
-//! guide points at no control on them.
+//! Before macOS 27.3 the user drags the app from the tray into the list, and
+//! macOS asks for the password or Touch ID. The tray reports each drop that a
+//! window took. A drop that brings no grant points to an old entry for the
+//! app in the list, which the user must remove first.
 
 use crate::{
     geometry::{Point, Rect},
@@ -46,9 +46,9 @@ pub struct Scene {
     /// A window of macOS's authentication agents is up: Touch ID or a
     /// password prompt that System Settings does not own.
     pub prompt: bool,
-    /// The dialog that asking for access shows before macOS 27.3, if it is
-    /// up. It belongs to its own agent, not to System Settings.
-    pub access_dialog: Option<Rect>,
+    /// Before macOS 27.3: a window took the app the user dragged from the
+    /// tray since the last scene.
+    pub dropped: bool,
     /// Left clicks anywhere since the last scene, if any.
     pub click: Option<Click>,
 }
@@ -111,9 +111,15 @@ const OK_COLUMN_FROM_BOTTOM: f64 = 90.0;
 /// After the first OK, the user is taken to have clicked them all after this
 /// many observations, about 8 seconds: the count can miss a click.
 const AFTER_FIRST_OK_OBSERVATIONS: u16 = 65;
+/// A drop is taken to have failed after this many observations without a
+/// grant or a password prompt, about 5 seconds.
+const AFTER_DROP_OBSERVATIONS: u16 = 42;
 
 #[derive(Debug, Default)]
 pub struct Progress {
+    /// Before macOS 27.3: observations since the last drop, while it has not
+    /// brought the grant.
+    since_drop: Option<u16>,
     /// The dialog that offered the scope, and its height when it appeared.
     scope_dialog: Option<(u32, f64)>,
     /// Observations left before the prompt's dialog counts as the review
@@ -143,8 +149,8 @@ impl Progress {
         if grant.is_done() {
             return None;
         }
-        if pane != Pane::ProtectionOverride {
-            return Some(Self::observe_switch(scene));
+        if pane.accepts_drop() {
+            return Some(self.observe_drop(scene));
         }
         if scene.has_prompt() {
             self.after_prompt = AFTER_PROMPT_OBSERVATIONS;
@@ -187,15 +193,28 @@ impl Progress {
         Some(self.review(dialog.bounds, scene.click))
     }
 
-    /// Before macOS 27.3: the dialog that adds the app to the list, then the
-    /// switch, which asks for the password or Touch ID.
-    fn observe_switch(scene: &Scene) -> Step {
+    /// Before macOS 27.3: the drag, then the password or Touch ID. A prompt
+    /// means the list took the drop; if the grant still does not come, the
+    /// user most likely cancelled, so the drag starts over without blame.
+    fn observe_drop(&mut self, scene: &Scene) -> Step {
+        if scene.dropped {
+            self.since_drop = Some(0);
+        }
         if scene.has_prompt() {
-            Step::Authenticate
-        } else if scene.access_dialog.is_some() {
-            Step::OpenSettings
-        } else {
-            Step::SwitchOn
+            self.since_drop = None;
+            return Step::Authenticate;
+        }
+        match self.since_drop {
+            Some(observed) => {
+                let observed = observed.saturating_add(1);
+                self.since_drop = Some(observed);
+                if observed >= AFTER_DROP_OBSERVATIONS {
+                    Step::ReplaceApp
+                } else {
+                    Step::DragApp
+                }
+            }
+            None => Step::DragApp,
         }
     }
 
@@ -274,17 +293,6 @@ const OVERRIDE_FROM_BOTTOM: f64 = 30.0;
 /// show: macOS's own password prompt explains itself, and the card would only
 /// cover it.
 pub fn anchor(step: Step, scene: &Scene, main: Option<Rect>) -> Option<Anchor> {
-    // The dialog shows before System Settings opens.
-    if step == Step::OpenSettings {
-        // Beside the dialog, level with its buttons at the bottom.
-        return scene.access_dialog.map(|dialog| Anchor {
-            target: dialog,
-            edges: &[Edge::Right, Edge::Left, Edge::Below],
-            align: Align::End,
-            bar: false,
-            aim: None,
-        });
-    }
     let main = main?;
     let dialog = scene.dialog().map(|w| w.bounds);
     // Under the list, as wide as it, next to the + and − buttons. Without
@@ -374,10 +382,16 @@ pub fn anchor(step: Step, scene: &Scene, main: Option<Rect>) -> Option<Anchor> {
             // Several OKs and the button under them: no one place to point.
             aim: None,
         },
-        // Under the list, as for the + button. The app's row can be anywhere
-        // in the list, so the card shows a switch instead of pointing at one.
-        Step::SwitchOn => footer(None),
-        Step::OpenSettings => unreachable!("anchored beside the dialog above"),
+        // The tray: right under the window, as wide as the list, so the app
+        // drags straight up into it. Without room below, over the list's
+        // last rows, which keeps the list above it.
+        Step::DragApp | Step::ReplaceApp => Anchor {
+            target: list,
+            edges: &[Edge::Below, Edge::Above],
+            align: Align::Center,
+            bar: true,
+            aim: None,
+        },
     })
 }
 
@@ -653,37 +667,87 @@ mod tests {
         );
     }
 
-    /// Before macOS 27.3: the dialog, the switch, then the prompt.
-    #[test]
-    fn older_lists_follow_the_dialog_and_the_switch() {
-        let mut progress = Progress::new();
-        let main = Rect::new(285.0, 120.0, 715.0, 600.0);
-        let mut asking = scene(false, &[]);
-        asking.access_dialog = Some(Rect::new(500.0, 300.0, 420.0, 230.0));
+    fn dropped() -> Scene {
+        Scene {
+            dropped: true,
+            ..Scene::default()
+        }
+    }
 
+    fn touch_id() -> Scene {
+        Scene {
+            prompt: true,
+            ..Scene::default()
+        }
+    }
+
+    /// Before macOS 27.3: the drag, then the prompt.
+    #[test]
+    fn older_lists_follow_the_drag_and_the_prompt() {
         for pane in [Pane::Accessibility, Pane::DeviceControl] {
+            let mut progress = Progress::new();
             let mut at = |scene: &Scene| progress.current(pane, Grant::Missing, scene);
-            assert_eq!(at(&asking), Some(Step::OpenSettings));
-            assert_eq!(at(&scene(false, &[])), Some(Step::SwitchOn));
-            let mut touch_id = scene(false, &[]);
-            touch_id.prompt = true;
-            assert_eq!(at(&touch_id), Some(Step::Authenticate));
+            assert_eq!(at(&Scene::default()), Some(Step::DragApp));
+            assert_eq!(at(&dropped()), Some(Step::DragApp));
+            assert_eq!(at(&touch_id()), Some(Step::Authenticate));
             assert_eq!(
                 at(&scene(false, &[dialog(7, 260.0, 337.0)])),
                 Some(Step::Authenticate)
             );
         }
+    }
 
-        // The dialog comes before System Settings' window.
-        let beside = anchor(Step::OpenSettings, &asking, None).unwrap();
-        assert_eq!(beside.target, asking.access_dialog.unwrap());
-        assert_eq!((beside.align, beside.aim), (Align::End, None));
+    /// A drop that brings neither a prompt nor the grant points to an old
+    /// entry in the way, until the next drop.
+    #[test]
+    fn a_drop_without_a_grant_asks_to_replace_the_entry() {
+        let mut progress = Progress::new();
+        let mut at = |scene: &Scene| progress.current(Pane::DeviceControl, Grant::Missing, scene);
 
-        // A bar under the list, with no arrow: the row is not known.
-        let switch = anchor(Step::SwitchOn, &scene(false, &[]), Some(main)).unwrap();
-        assert_eq!(switch.target, Rect::new(500.0, 640.0, 500.0, 80.0));
-        assert!(switch.bar);
-        assert_eq!(switch.aim, None);
-        assert_eq!(anchor(Step::SwitchOn, &scene(false, &[]), None), None);
+        // Without a drop, waiting never turns into a failure.
+        for _ in 0..AFTER_DROP_OBSERVATIONS * 2 {
+            assert_eq!(at(&Scene::default()), Some(Step::DragApp));
+        }
+
+        assert_eq!(at(&dropped()), Some(Step::DragApp));
+        for _ in 1..AFTER_DROP_OBSERVATIONS - 1 {
+            assert_eq!(at(&Scene::default()), Some(Step::DragApp));
+        }
+        assert_eq!(at(&Scene::default()), Some(Step::ReplaceApp));
+        assert_eq!(at(&Scene::default()), Some(Step::ReplaceApp));
+
+        // The next drop starts the wait again.
+        assert_eq!(at(&dropped()), Some(Step::DragApp));
+    }
+
+    /// A prompt shows the list took the drop: neither a slow password nor a
+    /// cancelled one counts as a failed drop.
+    #[test]
+    fn a_prompt_answers_the_drop() {
+        let mut progress = Progress::new();
+        let mut at = |scene: &Scene| progress.current(Pane::Accessibility, Grant::Missing, scene);
+        at(&dropped());
+        for _ in 0..AFTER_DROP_OBSERVATIONS * 2 {
+            assert_eq!(at(&touch_id()), Some(Step::Authenticate));
+        }
+        for _ in 0..AFTER_DROP_OBSERVATIONS * 2 {
+            assert_eq!(at(&Scene::default()), Some(Step::DragApp));
+        }
+    }
+
+    /// The tray lies right under the window, as wide as the list, with no
+    /// arrow; it is hidden while macOS asks for the password.
+    #[test]
+    fn the_tray_lies_under_the_list() {
+        let main = Rect::new(285.0, 120.0, 715.0, 600.0);
+        for step in [Step::DragApp, Step::ReplaceApp] {
+            let tray = anchor(step, &Scene::default(), Some(main)).unwrap();
+            assert_eq!(tray.target, Rect::new(500.0, 640.0, 500.0, 80.0));
+            assert_eq!(tray.edges, &[Edge::Below, Edge::Above]);
+            assert!(tray.bar);
+            assert_eq!(tray.aim, None);
+            assert_eq!(anchor(step, &Scene::default(), None), None);
+        }
+        assert_eq!(anchor(Step::Authenticate, &touch_id(), Some(main)), None);
     }
 }

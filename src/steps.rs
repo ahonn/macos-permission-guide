@@ -5,12 +5,13 @@ use crate::{grant::Grant, pane::Pane};
 /// One thing the user does in System Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Step {
-    /// Click "Open System Settings" in the dialog that asking for access
-    /// shows before macOS 27.3, while the app is not in the list yet. The
-    /// dialog adds the app to the list, switched off.
-    OpenSettings,
-    /// Turn on the app's switch in the list.
-    SwitchOn,
+    /// Drag the app from the band into the list, before macOS 27.3. If the
+    /// app is in the list already, turn on its switch instead.
+    DragApp,
+    /// The drop did not give the grant: an old entry for the app is in the
+    /// way. Select it, click −, then drag the app in again. It stands in for
+    /// [`Step::DragApp`], so no list includes it.
+    ReplaceApp,
     /// Select the app in the list and click − to take away a grant that does
     /// not cover what the host needs.
     RemoveApp,
@@ -36,8 +37,8 @@ impl Step {
     /// A stable name for the step, for logs and analytics.
     pub fn name(self) -> &'static str {
         match self {
-            Step::OpenSettings => "open_settings",
-            Step::SwitchOn => "switch_on",
+            Step::DragApp => "drag_app",
+            Step::ReplaceApp => "replace_app",
             Step::RemoveApp => "remove_app",
             Step::AddApp => "add_app",
             Step::PickApp => "pick_app",
@@ -50,10 +51,11 @@ impl Step {
     }
 
     /// The step of a list that `self` takes the place of: itself, except
-    /// for [`Step::LocateApp`].
+    /// for [`Step::LocateApp`] and [`Step::ReplaceApp`].
     pub fn listed_as(self) -> Step {
         match self {
             Step::LocateApp => Step::PickApp,
+            Step::ReplaceApp => Step::DragApp,
             step => step,
         }
     }
@@ -65,10 +67,9 @@ pub fn steps(pane: Pane, grant: Grant) -> &'static [Step] {
     use Step::*;
 
     match pane {
-        // The system dialog puts the app in the list, switched off. It only
-        // shows while the app is not in the list, so the guide can start at
-        // the switch.
-        Pane::Accessibility | Pane::DeviceControl => &[OpenSettings, SwitchOn, Authenticate],
+        // Dropping the app on the list adds it; macOS asks for the password
+        // or Touch ID to save the change.
+        Pane::Accessibility | Pane::DeviceControl => &[DragApp, Authenticate],
         Pane::ProtectionOverride => match grant {
             // macOS keeps the earlier choice, so the app has to be added again
             // for the user to choose differently.
@@ -112,10 +113,11 @@ mod tests {
     }
 
     #[test]
-    fn older_lists_only_need_the_dialog_and_the_switch() {
+    fn older_lists_take_the_app_by_drag() {
         assert_eq!(
             steps(Pane::DeviceControl, Grant::Missing),
-            &[Step::OpenSettings, Step::SwitchOn, Step::Authenticate]
+            &[Step::DragApp, Step::Authenticate]
         );
+        assert_eq!(Step::ReplaceApp.listed_as(), Step::DragApp);
     }
 }

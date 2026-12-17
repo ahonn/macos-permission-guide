@@ -44,10 +44,13 @@ fn main() {
                 _ => None,
             }),
             partial: "Demo is in the list, but it cannot read the Dock yet.".into(),
+            close: "Close".into(),
             step: Box::new(|step| {
                 match step {
-                    Step::OpenSettings => "Click “Open System Settings” in the dialog.",
-                    Step::SwitchOn => "Turn on Demo’s switch.",
+                    Step::DragApp => "Drag Demo into the list above.",
+                    Step::ReplaceApp => {
+                        "Still not allowed? Select Demo in the list, click −, then drag it in again."
+                    }
                     Step::RemoveApp => "Select Demo and click −.",
                     Step::AddApp => "Click + below the list.",
                     Step::PickApp => {

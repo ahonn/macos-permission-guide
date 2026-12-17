@@ -15,7 +15,9 @@ use super::{
     card::{Card, CardContent, Cue, ListContent, StepContent},
     labels,
     pointer::Pointer,
-    settings, windows,
+    settings,
+    tray::{Tray, TrayApp, TrayContent},
+    windows,
 };
 use crate::{
     geometry::{Point, Rect},
@@ -32,9 +34,8 @@ use crate::{
 const TICK_SECONDS: f64 = 0.12;
 /// The grant check talks to the TCC daemon, so it runs every few ticks.
 const GRANT_EVERY_TICKS: u32 = 4;
-/// The guide closes when neither System Settings nor the access dialog has
-/// shown for this many ticks, about 10 seconds: the user denied in the dialog,
-/// or System Settings never opened.
+/// The guide closes when System Settings has not shown for this many ticks,
+/// about 10 seconds: it never opened.
 const IDLE_TICKS: u32 = 84;
 
 /// The host's text. `{KEY}` in any of it becomes System Settings' label for
@@ -48,6 +49,8 @@ pub struct GuideStrings {
     pub reason: Box<dyn Fn(Step) -> Option<String>>,
     /// Shown when the host reports [`Grant::Partial`].
     pub partial: String,
+    /// Names the tray's close button for VoiceOver.
+    pub close: String,
 }
 
 pub struct GuideSpec {
@@ -63,9 +66,11 @@ pub trait GuideEvents {
     /// The grant changed. The guide has closed itself when
     /// [`Grant::is_done`] is true.
     fn on_grant(&self, _grant: Grant) {}
-    /// System Settings quit after showing a window, or neither it nor the
-    /// access dialog showed for a while. The guide has closed itself.
+    /// System Settings quit after showing a window, or it did not show for
+    /// a while. The guide has closed itself.
     fn on_settings_closed(&self) {}
+    /// The user closed the tray. The guide has closed itself.
+    fn on_dismissed(&self) {}
     /// The card moved on to `step`.
     fn on_step(&self, _step: Step) {}
 }
@@ -84,6 +89,9 @@ struct Inner {
     events: Box<dyn GuideEvents>,
     labels: Labels,
     card: RefCell<Card>,
+    /// Takes the card's place before macOS 27.3, where the user drags the
+    /// app into the list.
+    tray: RefCell<Option<Tray>>,
     pointer: RefCell<Pointer>,
     /// The step changed, so its arrow draws itself in when next shown.
     fresh_arrow: Cell<bool>,
@@ -101,10 +109,8 @@ struct TickState {
     rendered: Option<Rendered>,
     ticks: u32,
     saw_settings: bool,
-    /// Ticks in a row without System Settings or the access dialog on screen.
+    /// Ticks in a row without System Settings on screen.
     idle: u32,
-    /// The access dialog that was brought forward, by its agent's process.
-    raised_dialog: Option<i32>,
 }
 
 /// What the card shows: the grant, the step it is on, and the width of the
@@ -119,6 +125,7 @@ struct Rendered {
 enum Event {
     Grant(Grant),
     SettingsClosed,
+    Dismissed,
     Step(Step),
 }
 
@@ -130,12 +137,19 @@ impl PermissionGuide {
         spec: GuideSpec,
         events: impl GuideEvents + 'static,
     ) -> Self {
+        let tray = spec
+            .pane
+            .accepts_drop()
+            .then(TrayApp::current)
+            .flatten()
+            .map(|app| Tray::new(mtm, app));
         let inner = Rc::new(Inner {
             mtm,
             spec,
             events: Box::new(events),
             labels: labels::load(),
             card: RefCell::new(Card::new(mtm)),
+            tray: RefCell::new(tray),
             pointer: RefCell::new(Pointer::new(mtm)),
             fresh_arrow: Cell::new(false),
             state: RefCell::new(TickState {
@@ -147,7 +161,6 @@ impl PermissionGuide {
                 ticks: 0,
                 saw_settings: false,
                 idle: 0,
-                raised_dialog: None,
             }),
             timer: RefCell::new(None),
             closed: Cell::new(false),
@@ -203,6 +216,10 @@ impl Inner {
                     self.close();
                     self.events.on_settings_closed();
                 }
+                Event::Dismissed => {
+                    self.close();
+                    self.events.on_dismissed();
+                }
                 Event::Step(step) => self.events.on_step(step),
             }
         }
@@ -211,6 +228,13 @@ impl Inner {
     /// Updates the card and collects events, which fire once nothing is
     /// borrowed.
     fn update(&self, events: &mut Vec<Event>) {
+        let (dropped, dismissed) = self.tray.borrow().as_ref().map_or((false, false), |tray| {
+            (tray.take_dropped(), tray.take_dismissed())
+        });
+        if dismissed {
+            events.push(Event::Dismissed);
+            return;
+        }
         let mut state = self.state.borrow_mut();
         state.ticks = state.ticks.wrapping_add(1);
 
@@ -242,7 +266,6 @@ impl Inner {
         let on_screen = windows::on_screen();
         let own = pid.map(|pid| windows::of_process(&on_screen, pid));
         let settings_state = state.windows.classify(own.as_deref());
-        let access_dialog = settings::access_dialog_among(&on_screen);
         match settings_state {
             SettingsState::NotRunning if state.saw_settings => {
                 events.push(Event::SettingsClosed);
@@ -251,7 +274,7 @@ impl Inner {
             SettingsState::Main { .. } | SettingsState::Busy { .. } => state.saw_settings = true,
             SettingsState::NotRunning | SettingsState::Offscreen => {}
         }
-        if settings_state.window().is_some() || access_dialog.is_some() {
+        if settings_state.window().is_some() {
             state.idle = 0;
         } else if !state.saw_settings {
             state.idle += 1;
@@ -260,16 +283,6 @@ impl Inner {
                 return;
             }
         }
-        // The dialog can open behind the window of the app that asked.
-        match access_dialog {
-            Some((agent, _)) if state.raised_dialog != Some(agent) => {
-                state.raised_dialog = Some(agent);
-                settings::bring_forward(agent);
-            }
-            Some(_) => {}
-            None => state.raised_dialog = None,
-        }
-
         let scene = Scene {
             menu: open_menu(&on_screen, pid),
             dialogs: own
@@ -277,7 +290,7 @@ impl Inner {
                 .map(|own| state.windows.dialogs(own))
                 .unwrap_or_default(),
             prompt: settings::auth_prompt_among(&on_screen),
-            access_dialog: access_dialog.map(|(_, frame)| frame),
+            dropped,
             click: state.clicks.take(),
         };
         let step = state.progress.current(self.spec.pane, grant, &scene);
@@ -309,19 +322,18 @@ impl Inner {
             self.render(rendered);
         }
 
-        let card = self.card.borrow();
-        let mut pointer = self.pointer.borrow_mut();
-        // The dialog comes before System Settings, which may not be running.
-        if step == Some(Step::OpenSettings) {
-            match anchored {
-                Some(anchor) => self.place_against(&card, &mut pointer, anchor),
-                None => {
-                    card.hide();
-                    pointer.hide();
-                }
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            // Over another app the tray would only be in the way.
+            let shown = pid.is_some_and(settings::is_frontmost);
+            match anchored.filter(|_| shown) {
+                Some(anchor) => self.place_tray(tray, anchor),
+                None => tray.hide(),
             }
             return;
         }
+
+        let card = self.card.borrow();
+        let mut pointer = self.pointer.borrow_mut();
         let (Some(extent), Some(pid)) = (settings_state.extent(), pid) else {
             card.hide();
             pointer.hide();
@@ -375,6 +387,21 @@ impl Inner {
         }
     }
 
+    /// Places the tray along the list, under System Settings' window.
+    fn place_tray(&self, tray: &Tray, anchor: Anchor) {
+        let placed = windows::Flip::current(self.mtm).and_then(|flip| {
+            let screens = windows::visible_frames(self.mtm, flip);
+            let size = tray.size();
+            let (origin, _) =
+                layout::against(anchor.target, anchor.edges, anchor.align, &screens, size)?;
+            Some(flip.to_appkit(Rect::from_origin_size(origin, size)))
+        });
+        match placed {
+            Some(frame) => tray.show(frame),
+            None => tray.hide(),
+        }
+    }
+
     /// Places the list of steps clear of all System Settings' windows.
     fn place_beside(&self, card: &Card, extent: Rect) {
         let Some(flip) = windows::Flip::current(self.mtm) else {
@@ -396,6 +423,19 @@ impl Inner {
             bar_width,
         } = rendered;
         let strings = &self.spec.strings;
+        if let Some(tray) = self.tray.borrow_mut().as_mut() {
+            // The tray shows only during its steps; the prompt hides it.
+            if let (Some(step), Some(width)) = (current, bar_width) {
+                tray.set_content(&TrayContent {
+                    warning: step == Step::ReplaceApp,
+                    instruction: unquote(self.labels.spans(&(strings.step)(step))),
+                    reason: (strings.reason)(step).map(|reason| self.labels.fill(&reason)),
+                    close: strings.close.clone(),
+                    width: width as f64,
+                });
+            }
+            return;
+        }
         let list = steps(self.spec.pane, grant);
         let notice = (grant == Grant::Partial).then(|| self.labels.fill(&strings.partial));
         let content = match current.and_then(|current| {
@@ -434,21 +474,24 @@ impl Inner {
         let card = self.card.borrow();
         card.hide();
         card.close();
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            tray.hide();
+            tray.close();
+        }
         self.pointer.borrow_mut().close();
     }
 }
 
 /// What leads the eye during `step`. The card sits right next to the
-/// control of each step it shows for, and points at it; only a switch
-/// elsewhere in the window is drawn instead.
+/// control of each step it shows for, and points at it.
 fn cue(step: Step) -> Option<Cue> {
     match step {
-        Step::SwitchOn => Some(Cue::Switch),
         // No one control to point at: the review has several OKs, the app
         // can sit anywhere in the picker, and the prompt explains itself.
-        // The button under the review's OKs has not been measured.
-        // The dialog's buttons have not been measured.
-        Step::OpenSettings
+        // The button under the review's OKs has not been measured. The
+        // tray's steps never show on the card.
+        Step::DragApp
+        | Step::ReplaceApp
         | Step::ConfirmReview
         | Step::AllowOverride
         | Step::LocateApp
