@@ -30,7 +30,7 @@ Requires macOS 13 or later and Rust 1.87 or later. From macOS 27.3, request the 
 
 ```toml
 [target.'cfg(target_os = "macos")'.dependencies]
-macos-permission-guide = { git = "https://github.com/ahonn/macos-permission-guide" }
+macos-permission-guide = "0.1"
 ```
 
 ## Usage

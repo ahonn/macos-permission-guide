@@ -9,8 +9,8 @@ repository = "https://github.com/ahonn/macos-permission-guide"
 readme = "README.md"
 keywords = ["macos", "permission", "accessibility", "tcc", "onboarding"]
 categories = ["os::macos-apis", "gui"]
-# Not on crates.io until the API settles. Depend on it through git.
-publish = false
+# The README shows its images from GitHub.
+exclude = ["/.github", "/docs", "/scripts", "/release-plz.toml"]
 
 [package.metadata.docs.rs]
 default-target = "aarch64-apple-darwin"

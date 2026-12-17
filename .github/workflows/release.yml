@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  # Publish the version in Cargo.toml when crates.io does not have it yet, and
+  # tag it. No concurrency group here: a newer push could cancel a pending run
+  # and skip a release.
+  release:
+    if: github.repository_owner == 'ahonn'
+    # On macOS, so that cargo builds the AppKit side before it publishes.
+    runs-on: macos-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    steps:
+      - &checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - &install-rust
+        uses: dtolnay/rust-toolchain@stable
+      # No CARGO_REGISTRY_TOKEN: release-plz gets a short-lived crates.io token
+      # through trusted publishing (OIDC) when the secret is absent.
+      - uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Open or update the release PR, one run at a time, so pushes in quick
+  # succession update one PR instead of opening duplicates.
+  release-pr:
+    if: github.repository_owner == 'ahonn'
+    # On macOS, so that the semver check sees the `macos` module.
+    runs-on: macos-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-pr-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - *checkout
+      - *install-rust
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
