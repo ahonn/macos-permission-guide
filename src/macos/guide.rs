@@ -12,15 +12,12 @@ use objc2::{rc::Retained, MainThreadMarker};
 use objc2_foundation::NSTimer;
 
 use super::{
-    card::{Card, CardContent, Cue, ListContent, StepContent},
-    labels,
-    pointer::Pointer,
-    settings,
-    tray::{Tray, TrayApp, TrayContent},
+    labels, settings,
+    tray::{self, Tile, Tray, TrayApp, TrayContent},
     windows,
 };
 use crate::{
-    geometry::{Point, Rect},
+    geometry::Rect,
     grant::Grant,
     layout,
     pane::Pane,
@@ -30,7 +27,7 @@ use crate::{
     text::{unquote, Labels},
 };
 
-/// How often the card follows System Settings' windows.
+/// How often the tray follows System Settings' windows.
 const TICK_SECONDS: f64 = 0.12;
 /// The grant check talks to the TCC daemon, so it runs every few ticks.
 const GRANT_EVERY_TICKS: u32 = 4;
@@ -41,7 +38,8 @@ const IDLE_TICKS: u32 = 84;
 /// The host's text. `{KEY}` in any of it becomes System Settings' label for
 /// that key; see [`crate::text`].
 pub struct GuideStrings {
-    /// Heads the list of all steps, shown when the current step is unknown.
+    /// Names the tray for VoiceOver, such as "Allow MyApp in
+    /// {ACCESSIBILITY}".
     pub title: String,
     /// The instruction for a step.
     pub step: Box<dyn Fn(Step) -> String>,
@@ -60,8 +58,10 @@ pub struct GuideSpec {
     pub strings: GuideStrings,
 }
 
-/// What the guide tells its host. Both are called on the main thread, after
-/// the guide has updated itself, so the host may close the guide from them.
+/// What the guide tells its host. All are called on the main thread, after
+/// [`PermissionGuide::show`] has returned and the guide has updated itself, so
+/// the host may close or drop the guide from them. A closed guide calls
+/// nothing more.
 pub trait GuideEvents {
     /// The grant changed. The guide has closed itself when
     /// [`Grant::is_done`] is true.
@@ -71,11 +71,11 @@ pub trait GuideEvents {
     fn on_settings_closed(&self) {}
     /// The user closed the tray. The guide has closed itself.
     fn on_dismissed(&self) {}
-    /// The card moved on to `step`.
+    /// The tray moved on to `step`.
     fn on_step(&self, _step: Step) {}
 }
 
-/// A running guide. Dropping it closes the card.
+/// A running guide. Dropping it closes the tray.
 ///
 /// It lives on the main thread. A Tauri host can keep it in
 /// `objc2::MainThreadBound` to store it in managed state.
@@ -88,13 +88,8 @@ struct Inner {
     spec: GuideSpec,
     events: Box<dyn GuideEvents>,
     labels: Labels,
-    card: RefCell<Card>,
-    /// Takes the card's place before macOS 27.3, where the user drags the
-    /// app into the list.
+    /// `None` when the app's bundle or executable cannot be found.
     tray: RefCell<Option<Tray>>,
-    pointer: RefCell<Pointer>,
-    /// The step changed, so its arrow draws itself in when next shown.
-    fresh_arrow: Cell<bool>,
     state: RefCell<TickState>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     closed: Cell<bool>,
@@ -105,7 +100,7 @@ struct TickState {
     clicks: windows::Clicks,
     progress: Progress,
     grant: Option<Grant>,
-    /// What the card shows: the grant and the step it marks.
+    /// What the tray shows: the grant and the step it marks.
     rendered: Option<Rendered>,
     ticks: u32,
     saw_settings: bool,
@@ -113,13 +108,14 @@ struct TickState {
     idle: u32,
 }
 
-/// What the card shows: the grant, the step it is on, and the width of the
-/// bar it is drawn as, in whole points.
+/// What the tray shows: the grant, the step it is on, its width in whole
+/// points, and whether it has room for the app's tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rendered {
     grant: Grant,
     step: Option<Step>,
-    bar_width: Option<i64>,
+    width: Option<i64>,
+    tile: bool,
 }
 
 enum Event {
@@ -129,29 +125,54 @@ enum Event {
     Step(Step),
 }
 
+/// Tells `host` about `events` in order. `close` closes the guide, which sets
+/// `closed`; so can the host, and then the rest of the events are dropped.
+fn deliver(events: Vec<Event>, closed: &Cell<bool>, close: impl Fn(), host: &dyn GuideEvents) {
+    for event in events {
+        if closed.get() {
+            return;
+        }
+        match event {
+            Event::Grant(grant) => {
+                if grant.is_done() {
+                    close();
+                }
+                host.on_grant(grant);
+            }
+            Event::SettingsClosed => {
+                close();
+                host.on_settings_closed();
+            }
+            Event::Dismissed => {
+                close();
+                host.on_dismissed();
+            }
+            Event::Step(step) => host.on_step(step),
+        }
+    }
+}
+
 impl PermissionGuide {
-    /// Starts following System Settings. It does not open System Settings;
-    /// call [`super::settings::open`] for that.
+    /// Starts following System Settings, from the main run loop's next turns.
+    /// It does not open System Settings; call [`super::settings::open`] for
+    /// that.
     pub fn show(
         mtm: MainThreadMarker,
         spec: GuideSpec,
         events: impl GuideEvents + 'static,
     ) -> Self {
-        let tray = spec
-            .pane
-            .accepts_drop()
-            .then(TrayApp::current)
-            .flatten()
-            .map(|app| Tray::new(mtm, app));
+        let labels = labels::load();
+        let tray = TrayApp::current().map(|app| {
+            let tray = Tray::new(mtm, app);
+            tray.set_title(&labels.fill(&spec.strings.title));
+            tray
+        });
         let inner = Rc::new(Inner {
             mtm,
             spec,
             events: Box::new(events),
-            labels: labels::load(),
-            card: RefCell::new(Card::new(mtm)),
+            labels,
             tray: RefCell::new(tray),
-            pointer: RefCell::new(Pointer::new(mtm)),
-            fresh_arrow: Cell::new(false),
             state: RefCell::new(TickState {
                 windows: SettingsWindows::new(),
                 clicks: windows::Clicks::new(),
@@ -172,11 +193,12 @@ impl PermissionGuide {
                 inner.tick();
             }
         });
+        // SAFETY: the timer fires on this thread, the main one, where the
+        // block's contents live.
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_repeats_block(TICK_SECONDS, true, &block)
         };
         *inner.timer.borrow_mut() = Some(timer);
-        inner.tick();
 
         Self { inner }
     }
@@ -203,32 +225,13 @@ impl Inner {
         }
         let mut events = Vec::new();
         self.update(&mut events);
-
-        for event in events {
-            match event {
-                Event::Grant(grant) => {
-                    if grant.is_done() {
-                        self.close();
-                    }
-                    self.events.on_grant(grant);
-                }
-                Event::SettingsClosed => {
-                    self.close();
-                    self.events.on_settings_closed();
-                }
-                Event::Dismissed => {
-                    self.close();
-                    self.events.on_dismissed();
-                }
-                Event::Step(step) => self.events.on_step(step),
-            }
-        }
+        deliver(events, &self.closed, || self.close(), &*self.events);
     }
 
-    /// Updates the card and collects events, which fire once nothing is
+    /// Updates the tray and collects events, which fire once nothing is
     /// borrowed.
     fn update(&self, events: &mut Vec<Event>) {
-        let (dropped, dismissed) = self.tray.borrow().as_ref().map_or((false, false), |tray| {
+        let (dropped, dismissed) = self.tray.borrow().as_ref().map_or((None, false), |tray| {
             (tray.take_dropped(), tray.take_dismissed())
         });
         if dismissed {
@@ -239,7 +242,7 @@ impl Inner {
         state.ticks = state.ticks.wrapping_add(1);
 
         // While the user authenticates, the grant can land at any moment:
-        // look every tick so the card goes away with the dialogs.
+        // look every tick so the tray goes away with the dialogs.
         let authenticating = state
             .rendered
             .is_some_and(|rendered| rendered.step == Some(Step::Authenticate));
@@ -271,7 +274,7 @@ impl Inner {
                 events.push(Event::SettingsClosed);
                 return;
             }
-            SettingsState::Main { .. } | SettingsState::Busy { .. } => state.saw_settings = true,
+            SettingsState::Shown(_) => state.saw_settings = true,
             SettingsState::NotRunning | SettingsState::Offscreen => {}
         }
         if settings_state.window().is_some() {
@@ -283,29 +286,36 @@ impl Inner {
                 return;
             }
         }
-        let scene = Scene {
+        let mut scene = Scene {
+            window: settings_state.window(),
             menu: open_menu(&on_screen, pid),
             dialogs: own
                 .as_deref()
                 .map(|own| state.windows.dialogs(own))
                 .unwrap_or_default(),
             prompt: settings::auth_prompt_among(&on_screen),
-            dropped,
+            dropped: dropped.and_then(|at| {
+                windows::Flip::current(self.mtm).map(|flip| flip.point_to_quartz(at))
+            }),
             click: state.clicks.take(),
         };
         let step = state.progress.current(self.spec.pane, grant, &scene);
-        let anchored = step.and_then(|step| anchor(step, &scene, settings_state.window()));
-        let bar_width = anchored.filter(|anchor| anchor.bar).map(|anchor| {
-            anchor
-                .target
-                .width
-                .clamp(BAR_MIN_WIDTH, BAR_MAX_WIDTH)
-                .round() as i64
+        state.progress.hold(&mut scene);
+        let anchored = step.and_then(|step| anchor(step, &scene));
+        let width = anchored.map(|anchor| {
+            let width = if anchor.bar {
+                anchor.target.width.clamp(BAR_MIN_WIDTH, BAR_MAX_WIDTH)
+            } else {
+                tray::WIDTH
+            };
+            width.round() as i64
         });
+        let tile = anchored.is_some_and(|anchor| anchor.tile);
         let rendered = Rendered {
             grant,
             step,
-            bar_width,
+            width,
+            tile,
         };
         let changed = state.rendered != Some(rendered);
         if changed {
@@ -323,96 +333,32 @@ impl Inner {
         }
 
         if let Some(tray) = self.tray.borrow().as_ref() {
-            // Over another app the tray would only be in the way.
+            // Over another app the tray would only be in the way. Without an
+            // anchor, macOS's own prompt is up, and the tray would cover it.
             let shown = pid.is_some_and(settings::is_frontmost);
             match anchored.filter(|_| shown) {
                 Some(anchor) => self.place_tray(tray, anchor),
                 None => tray.hide(),
             }
-            return;
-        }
-
-        let card = self.card.borrow();
-        let mut pointer = self.pointer.borrow_mut();
-        let (Some(extent), Some(pid)) = (settings_state.extent(), pid) else {
-            card.hide();
-            pointer.hide();
-            return;
-        };
-        // Over another app the card would only be in the way.
-        if !settings::is_frontmost(pid) {
-            card.hide();
-            pointer.hide();
-            return;
-        }
-        match (step, anchored) {
-            (Some(_), Some(anchor)) => self.place_against(&card, &mut pointer, anchor),
-            // macOS's own prompt is up: the card would only cover it.
-            (Some(_), None) => {
-                card.hide();
-                pointer.hide();
-            }
-            (None, _) => {
-                pointer.hide();
-                self.place_beside(&card, extent);
-            }
         }
     }
 
-    /// Places the card against the window the current step is about, with
-    /// an arrow from the card to the control to click.
-    fn place_against(&self, card: &Card, pointer: &mut Pointer, anchor: Anchor) {
-        let placed = windows::Flip::current(self.mtm).and_then(|flip| {
-            let screens = windows::visible_frames(self.mtm, flip);
-            let size = card.size();
-            let (origin, _) =
-                layout::against(anchor.target, anchor.edges, anchor.align, &screens, size)?;
-            Some((flip, origin, size))
-        });
-        let Some((flip, origin, size)) = placed else {
-            card.hide();
-            pointer.hide();
-            return;
-        };
-        card.show(flip.to_appkit(Rect::from_origin_size(origin, size)));
-        match card.arrow_tail().zip(anchor.aim) {
-            Some((tail, aim)) => {
-                let tail = Point {
-                    x: origin.x + tail.x,
-                    y: origin.y + tail.y,
-                };
-                pointer.show(flip, tail, aim, self.fresh_arrow.replace(false));
-            }
-            None => pointer.hide(),
-        }
-    }
-
-    /// Places the tray along the list, under System Settings' window.
+    /// Places the tray against the window the current step is about, with
+    /// its cue toward that window.
     fn place_tray(&self, tray: &Tray, anchor: Anchor) {
         let placed = windows::Flip::current(self.mtm).and_then(|flip| {
             let screens = windows::visible_frames(self.mtm, flip);
             let size = tray.size();
-            let (origin, _) =
+            let (origin, edge) =
                 layout::against(anchor.target, anchor.edges, anchor.align, &screens, size)?;
-            Some(flip.to_appkit(Rect::from_origin_size(origin, size)))
+            Some((flip.to_appkit(Rect::from_origin_size(origin, size)), edge))
         });
         match placed {
-            Some(frame) => tray.show(frame),
+            Some((frame, edge)) => {
+                tray.point(anchor.beside.unwrap_or(edge));
+                tray.show(frame);
+            }
             None => tray.hide(),
-        }
-    }
-
-    /// Places the list of steps clear of all System Settings' windows.
-    fn place_beside(&self, card: &Card, extent: Rect) {
-        let Some(flip) = windows::Flip::current(self.mtm) else {
-            card.hide();
-            return;
-        };
-        let screens = windows::visible_frames(self.mtm, flip);
-        let size = card.size();
-        match layout::place(extent, &screens, size) {
-            Some((origin, _)) => card.show(flip.to_appkit(Rect::from_origin_size(origin, size))),
-            None => card.hide(),
         }
     }
 
@@ -420,48 +366,35 @@ impl Inner {
         let Rendered {
             grant,
             step: current,
-            bar_width,
+            width,
+            tile: has_tile,
         } = rendered;
-        let strings = &self.spec.strings;
-        if let Some(tray) = self.tray.borrow_mut().as_mut() {
-            // The tray shows only during its steps; the prompt hides it.
-            if let (Some(step), Some(width)) = (current, bar_width) {
-                tray.set_content(&TrayContent {
-                    warning: step == Step::ReplaceApp,
-                    instruction: unquote(self.labels.spans(&(strings.step)(step))),
-                    reason: (strings.reason)(step).map(|reason| self.labels.fill(&reason)),
-                    close: strings.close.clone(),
-                    width: width as f64,
-                });
-            }
+        // The tray shows only during a step; the prompt hides it.
+        let (Some(step), Some(width)) = (current, width) else {
             return;
-        }
-        let list = steps(self.spec.pane, grant);
-        let notice = (grant == Grant::Partial).then(|| self.labels.fill(&strings.partial));
-        let content = match current.and_then(|current| {
-            let index = list.iter().position(|step| *step == current.listed_as())?;
-            Some((current, index))
-        }) {
-            Some((step, index)) => CardContent::Step(StepContent {
-                cue: cue(step),
+        };
+        let strings = &self.spec.strings;
+        let pane = self.spec.pane;
+        let tile = if pane.accepts_drop() {
+            Tile::Drag
+        } else {
+            let list = steps(pane, grant);
+            Tile::Progress {
+                index: step.position_in(list).unwrap_or(0),
+                count: list.len(),
+            }
+        };
+        if let Some(tray) = self.tray.borrow_mut().as_mut() {
+            tray.set_content(&TrayContent {
+                warning: step == Step::ReplaceApp,
+                notice: (grant == Grant::Partial).then(|| self.labels.fill(&strings.partial)),
                 instruction: unquote(self.labels.spans(&(strings.step)(step))),
                 reason: (strings.reason)(step).map(|reason| self.labels.fill(&reason)),
-                notice,
-                index,
-                count: list.len(),
-                bar_width: bar_width.map(|width| width as f64),
-            }),
-            None => CardContent::List(ListContent {
-                title: self.labels.fill(&strings.title),
-                notice,
-                steps: list
-                    .iter()
-                    .map(|step| self.labels.fill(&(strings.step)(*step)))
-                    .collect(),
-            }),
-        };
-        self.card.borrow_mut().set_content(&content);
-        self.fresh_arrow.set(true);
+                tile: has_tile.then_some(tile),
+                close: strings.close.clone(),
+                width: width as f64,
+            });
+        }
     }
 
     fn close(&self) {
@@ -471,32 +404,10 @@ impl Inner {
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.invalidate();
         }
-        let card = self.card.borrow();
-        card.hide();
-        card.close();
         if let Some(tray) = self.tray.borrow().as_ref() {
             tray.hide();
             tray.close();
         }
-        self.pointer.borrow_mut().close();
-    }
-}
-
-/// What leads the eye during `step`. The card sits right next to the
-/// control of each step it shows for, and points at it.
-fn cue(step: Step) -> Option<Cue> {
-    match step {
-        // No one control to point at: the review has several OKs, the app
-        // can sit anywhere in the picker, and the prompt explains itself.
-        // The button under the review's OKs has not been measured. The
-        // tray's steps never show on the card.
-        Step::DragApp
-        | Step::ReplaceApp
-        | Step::ConfirmReview
-        | Step::AllowOverride
-        | Step::LocateApp
-        | Step::Authenticate => None,
-        Step::AddApp | Step::RemoveApp | Step::PickApp | Step::ChooseScope => Some(Cue::Arrow),
     }
 }
 
@@ -518,4 +429,41 @@ fn open_menu(on_screen: &[windows::OwnedWindow], settings_pid: Option<i32>) -> O
         .iter()
         .find(|w| pane.contains(&w.pid))
         .map(|w| w.info.bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes down what it hears, and closes the guide when the grant changes.
+    struct Host {
+        closed: Rc<Cell<bool>>,
+        heard: RefCell<Vec<&'static str>>,
+    }
+
+    impl GuideEvents for Host {
+        fn on_grant(&self, _grant: Grant) {
+            self.heard.borrow_mut().push("grant");
+            self.closed.set(true);
+        }
+        fn on_step(&self, _step: Step) {
+            self.heard.borrow_mut().push("step");
+        }
+    }
+
+    #[test]
+    fn a_host_that_closes_the_guide_hears_nothing_more() {
+        let closed = Rc::new(Cell::new(false));
+        let host = Host {
+            closed: closed.clone(),
+            heard: RefCell::default(),
+        };
+        let events = vec![
+            Event::Step(Step::RemoveApp),
+            Event::Grant(Grant::Partial),
+            Event::Step(Step::AddApp),
+        ];
+        deliver(events, &closed, || closed.set(true), &host);
+        assert_eq!(*host.heard.borrow(), ["step", "grant"]);
+    }
 }

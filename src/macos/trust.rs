@@ -30,16 +30,18 @@ fn target_option_key() -> Option<&'static CFString> {
     static ADDRESS: OnceLock<Option<usize>> = OnceLock::new();
     let address = (*ADDRESS.get_or_init(|| {
         let name: &CStr = c"kAXTrustedCheckOptionTargetBundleIdentifier";
+        // SAFETY: `name` is a C string that outlives the call.
         let symbol = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
-        // The symbol is a global `CFStringRef` that the framework never releases.
-        (!symbol.is_null()).then(|| unsafe { *(symbol as *const usize) })
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: the symbol is a global `CFStringRef`.
+        let key = unsafe { *(symbol as *const *const CFString) };
+        (!key.is_null()).then_some(key as usize)
     }))?;
+    // SAFETY: the address is not null, and the framework never releases the
+    // string there.
     Some(unsafe { &*(address as *const CFString) })
-}
-
-/// Whether macOS supports asking about a target app.
-pub fn supports_targets() -> bool {
-    target_option_key().is_some()
 }
 
 /// Whether this process may control `target`, a bundle identifier or
@@ -52,6 +54,7 @@ pub fn supports_targets() -> bool {
 /// With `prompt`, macOS registers the request. Before macOS 27.3 that shows a
 /// dialog. From macOS 27.3 it only lists the app under "Recently Requested".
 pub fn is_trusted(prompt: bool, target: Option<&str>) -> bool {
+    // SAFETY: a constant string of ApplicationServices.
     let prompt_key: &CFString = unsafe { kAXTrustedCheckOptionPrompt };
     let prompt_value = CFBoolean::new(prompt);
 
@@ -64,5 +67,6 @@ pub fn is_trusted(prompt: bool, target: Option<&str>) -> bool {
     }
 
     let options = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+    // SAFETY: the options are a dictionary with the types the keys ask for.
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }

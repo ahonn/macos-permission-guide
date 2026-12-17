@@ -1,11 +1,11 @@
-//! The steps the card lists. The host supplies the text for each one.
+//! The steps of a grant. The host supplies the text for each one.
 
 use crate::{grant::Grant, pane::Pane};
 
 /// One thing the user does in System Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Step {
-    /// Drag the app from the band into the list, before macOS 27.3. If the
+    /// Drag the app from the tray into the list, before macOS 27.3. If the
     /// app is in the list already, turn on its switch instead.
     DragApp,
     /// The drop did not give the grant: an old entry for the app is in the
@@ -15,15 +15,24 @@ pub enum Step {
     /// Select the app in the list and click − to take away a grant that does
     /// not cover what the host needs.
     RemoveApp,
+    /// Click the list's row in Privacy & Security, when the link that opens
+    /// System Settings stops there.
+    OpenList,
+    /// Turn on the switch of the app, which its request put in the list.
+    TurnOnApp,
     /// Click + below the list.
     AddApp,
     /// Choose the app under "Recently Requested" in the + menu.
     PickApp,
-    /// Find the app in the picker that "Choose App…" in the + menu opens.
-    /// It stands in for [`Step::PickApp`], so no list includes it.
+    /// Find the app in a file picker. Some lists open it straight from +. For
+    /// [`Pane::ProtectionOverride`] it comes from "Choose App…" in the + menu
+    /// and stands in for [`Step::PickApp`]. For
+    /// [`Pane::RequestedScreenRecording`] it comes from the + button and
+    /// stands in for [`Step::TurnOnApp`].
     LocateApp,
-    /// Choose between "Override System Protections" and "Choose Apps". The
-    /// text depends on the host's [`Scope`](crate::grant::Scope).
+    /// Choose between everything and a part: "Override System Protections"
+    /// and "Choose Apps", or "Bypass System Protections" and "Choose
+    /// Folders". The text depends on what the host needs.
     ChooseScope,
     /// Click OK on each item of the review sheet.
     ConfirmReview,
@@ -40,6 +49,8 @@ impl Step {
             Step::DragApp => "drag_app",
             Step::ReplaceApp => "replace_app",
             Step::RemoveApp => "remove_app",
+            Step::OpenList => "open_list",
+            Step::TurnOnApp => "turn_on_app",
             Step::AddApp => "add_app",
             Step::PickApp => "pick_app",
             Step::LocateApp => "locate_app",
@@ -50,26 +61,41 @@ impl Step {
         }
     }
 
-    /// The step of a list that `self` takes the place of: itself, except
-    /// for [`Step::LocateApp`] and [`Step::ReplaceApp`].
-    pub fn listed_as(self) -> Step {
-        match self {
-            Step::LocateApp => Step::PickApp,
-            Step::ReplaceApp => Step::DragApp,
-            step => step,
-        }
+    /// Where `self` is in `list`. A step that is not listed can stand in for
+    /// another: [`Step::LocateApp`] for [`Step::PickApp`] or
+    /// [`Step::TurnOnApp`], and [`Step::ReplaceApp`] for [`Step::DragApp`].
+    pub(crate) fn position_in(self, list: &[Step]) -> Option<usize> {
+        let position = |step: Step| list.iter().position(|listed| *listed == step);
+        position(self).or_else(|| match self {
+            Step::LocateApp => position(Step::PickApp).or_else(|| position(Step::TurnOnApp)),
+            Step::ReplaceApp => position(Step::DragApp),
+            _ => None,
+        })
     }
 }
 
 /// The steps for `pane`, given the grant the host reports. Steps are in the
 /// order the user takes them.
-pub fn steps(pane: Pane, grant: Grant) -> &'static [Step] {
+pub(crate) fn steps(pane: Pane, grant: Grant) -> &'static [Step] {
     use Step::*;
 
     match pane {
         // Dropping the app on the list adds it; macOS asks for the password
         // or Touch ID to save the change.
-        Pane::Accessibility | Pane::DeviceControl => &[DragApp, Authenticate],
+        Pane::Accessibility
+        | Pane::DeviceControl
+        | Pane::FullDiskAccess
+        | Pane::ScreenRecording => &[DragApp, Authenticate],
+        Pane::ReviewedFullDiskAccess => &[
+            OpenList,
+            AddApp,
+            LocateApp,
+            ChooseScope,
+            ConfirmReview,
+            AllowOverride,
+            Authenticate,
+        ],
+        Pane::RequestedScreenRecording => &[TurnOnApp, Authenticate],
         Pane::ProtectionOverride => match grant {
             // macOS keeps the earlier choice, so the app has to be added again
             // for the user to choose differently.
@@ -118,6 +144,20 @@ mod tests {
             steps(Pane::DeviceControl, Grant::Missing),
             &[Step::DragApp, Step::Authenticate]
         );
-        assert_eq!(Step::ReplaceApp.listed_as(), Step::DragApp);
+    }
+
+    #[test]
+    fn a_step_stands_in_only_where_it_is_not_listed() {
+        let control = steps(Pane::ProtectionOverride, Grant::Missing);
+        assert_eq!(
+            Step::LocateApp.position_in(control),
+            Step::PickApp.position_in(control)
+        );
+        let disk = steps(Pane::ReviewedFullDiskAccess, Grant::Missing);
+        assert_eq!(Step::LocateApp.position_in(disk), Some(2));
+        assert_eq!(Step::PickApp.position_in(disk), None);
+
+        let drag = steps(Pane::FullDiskAccess, Grant::Missing);
+        assert_eq!(Step::ReplaceApp.position_in(drag), Some(0));
     }
 }

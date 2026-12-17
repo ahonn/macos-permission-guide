@@ -9,7 +9,7 @@ use objc2_foundation::{NSString, NSURL};
 use super::windows;
 use crate::pane::Pane;
 
-pub const BUNDLE_ID: &str = "com.apple.systempreferences";
+const BUNDLE_ID: &str = "com.apple.systempreferences";
 /// The extension that draws Privacy & Security, including the + menu of its
 /// lists. Its process name follows the system language; its bundle ID does not.
 const PANE_BUNDLE_ID: &str = "com.apple.settings.PrivacySecurity.extension";
@@ -25,16 +25,11 @@ const COLD_START_RETRIES: [Duration; 2] = [Duration::from_millis(350), Duration:
 
 /// System Settings' process identifier, if it is running.
 pub fn pid() -> Option<i32> {
-    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
-        BUNDLE_ID,
-    ));
-    apps.iter()
-        .find(|app| !app.isTerminated())
-        .map(|app| app.processIdentifier())
+    pids(BUNDLE_ID).first().copied()
 }
 
 /// The process identifiers of the Privacy & Security extension.
-pub fn pane_pids() -> Vec<i32> {
+pub(super) fn pane_pids() -> Vec<i32> {
     pids(PANE_BUNDLE_ID)
 }
 

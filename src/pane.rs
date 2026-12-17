@@ -1,13 +1,18 @@
 //! The System Settings lists that hold a grant, and how each macOS version
 //! names and opens them.
 //!
-//! Only the list for controlling other apps is described so far. Full Disk
-//! Access and Screen Recording join when a host needs them.
+//! Each variant of [`Pane`] is a list as one range of macOS versions shows it.
+//! Pick it with [`Pane::control_apps`], [`Pane::full_disk_access`] or
+//! [`Pane::screen_recording`].
 
 /// The first macOS with System Settings. The guide only knows its windows:
 /// System Preferences, before it, is laid out differently and has not been
 /// measured.
 const FIRST_GUIDED: OsVersion = OsVersion::new(13, 0, 0);
+
+/// The first macOS whose lists take apps through their + button instead of a
+/// drop.
+const FIRST_WITHOUT_DROPS: OsVersion = OsVersion::new(27, 3, 0);
 
 /// Whether the guide can lead the user on `os`.
 pub fn has_guide(os: OsVersion) -> bool {
@@ -32,7 +37,7 @@ impl OsVersion {
     }
 }
 
-/// The Privacy & Security list that lets an app control other apps.
+/// The Privacy & Security list that holds a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pane {
     /// Accessibility, before macOS 27.
@@ -44,6 +49,19 @@ pub enum Pane {
     /// shows no dialog. The user adds the app with the list's + button, then
     /// allows it to control all apps or only chosen ones.
     ProtectionOverride,
+    /// Full Disk Access, before macOS 27.3.
+    FullDiskAccess,
+    /// Full Disk Access, macOS 27.3 and later. The + button opens a file
+    /// picker. After that the user chooses between all data and some folders,
+    /// and reviews the choice, as in [`Pane::ProtectionOverride`].
+    ReviewedFullDiskAccess,
+    /// Screen Recording, before macOS 27.3. macOS 15 renamed it to Screen &
+    /// System Audio Recording.
+    ScreenRecording,
+    /// Screen & System Audio Recording, macOS 27.3 and later. The host calls
+    /// `CGRequestScreenCaptureAccess` before it opens the list: that lists the
+    /// app with its switch off, and the user turns it on.
+    RequestedScreenRecording,
 }
 
 /// How far a System Settings link reaches.
@@ -66,16 +84,38 @@ impl Deeplink {
 
 const ACCESSIBILITY_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+const FULL_DISK_ACCESS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+const SCREEN_RECORDING_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
 impl Pane {
     /// The list that holds the grant for controlling other apps on `os`.
     pub fn control_apps(os: OsVersion) -> Pane {
-        if os >= OsVersion::new(27, 3, 0) {
+        if os >= FIRST_WITHOUT_DROPS {
             Pane::ProtectionOverride
         } else if os >= OsVersion::new(27, 0, 0) {
             Pane::DeviceControl
         } else {
             Pane::Accessibility
+        }
+    }
+
+    /// The list that holds Full Disk Access on `os`.
+    pub fn full_disk_access(os: OsVersion) -> Pane {
+        if os >= FIRST_WITHOUT_DROPS {
+            Pane::ReviewedFullDiskAccess
+        } else {
+            Pane::FullDiskAccess
+        }
+    }
+
+    /// The list that holds Screen Recording on `os`.
+    pub fn screen_recording(os: OsVersion) -> Pane {
+        if os >= FIRST_WITHOUT_DROPS {
+            Pane::RequestedScreenRecording
+        } else {
+            Pane::ScreenRecording
         }
     }
 
@@ -86,16 +126,38 @@ impl Pane {
             // most reporters, but one report on the release candidate says
             // it stops at Privacy & Security.
             Pane::ProtectionOverride => Deeplink::Undocumented(ACCESSIBILITY_URL),
+            Pane::FullDiskAccess => Deeplink::Exact(FULL_DISK_ACCESS_URL),
+            // On macOS 27.3 (26C60) the link stops at Privacy & Security, so
+            // the steps start with `Step::OpenList`.
+            Pane::ReviewedFullDiskAccess => Deeplink::Undocumented(FULL_DISK_ACCESS_URL),
+            Pane::ScreenRecording | Pane::RequestedScreenRecording => {
+                Deeplink::Exact(SCREEN_RECORDING_URL)
+            }
         }
     }
 
-    /// Whether the list takes an app dragged into it. macOS 27.3 refuses
-    /// drops on System & App Protection Override; the user adds apps with
-    /// its + button instead.
+    /// Whether the guide has the user drag the app into the list. From macOS
+    /// 27.3 the user adds apps with the list's + button instead: System & App
+    /// Protection Override refuses drops.
     pub fn accepts_drop(&self) -> bool {
         match self {
-            Pane::Accessibility | Pane::DeviceControl => true,
-            Pane::ProtectionOverride => false,
+            Pane::Accessibility
+            | Pane::DeviceControl
+            | Pane::FullDiskAccess
+            | Pane::ScreenRecording => true,
+            Pane::ProtectionOverride
+            | Pane::ReviewedFullDiskAccess
+            | Pane::RequestedScreenRecording => false,
+        }
+    }
+
+    /// How many items the review sheet lists, each with its own OK. Zero for
+    /// lists without a review.
+    pub(crate) fn review_items(&self) -> u32 {
+        match self {
+            Pane::ProtectionOverride => 5,
+            Pane::ReviewedFullDiskAccess => 3,
+            _ => 0,
         }
     }
 }
@@ -126,6 +188,20 @@ mod tests {
             Pane::control_apps(OsVersion::new(28, 0, 0)),
             Pane::ProtectionOverride
         );
+    }
+
+    #[test]
+    fn every_list_stops_taking_drops_in_27_3() {
+        let before = OsVersion::new(27, 2, 1);
+        let after = OsVersion::new(27, 3, 0);
+        for list in [
+            Pane::control_apps,
+            Pane::full_disk_access,
+            Pane::screen_recording,
+        ] {
+            assert!(list(before).accepts_drop());
+            assert!(!list(after).accepts_drop());
+        }
     }
 
     #[test]

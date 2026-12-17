@@ -55,28 +55,8 @@ impl Rect {
         )
     }
 
-    pub fn mid_x(&self) -> f64 {
-        self.x + self.width / 2.0
-    }
-
-    pub fn mid_y(&self) -> f64 {
-        self.y + self.height / 2.0
-    }
-
     pub fn area(&self) -> f64 {
         self.width.max(0.0) * self.height.max(0.0)
-    }
-
-    /// The smallest rectangle that holds both.
-    pub fn union(&self, other: &Rect) -> Rect {
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        Rect::new(
-            x,
-            y,
-            self.max_x().max(other.max_x()) - x,
-            self.max_y().max(other.max_y()) - y,
-        )
     }
 
     /// The overlap of the two, or `None` when they do not overlap.
@@ -86,6 +66,11 @@ impl Rect {
         let max_x = self.max_x().min(other.max_x());
         let max_y = self.max_y().min(other.max_y());
         (max_x > x && max_y > y).then(|| Rect::new(x, y, max_x - x, max_y - y))
+    }
+
+    /// Whether `point` is inside the rectangle or on its edge.
+    pub fn contains(&self, point: Point) -> bool {
+        (self.x..=self.max_x()).contains(&point.x) && (self.y..=self.max_y()).contains(&point.y)
     }
 
     /// Whether `other` lies entirely inside this rectangle.
@@ -100,13 +85,6 @@ impl Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn union_covers_both() {
-        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
-        let b = Rect::new(5.0, -5.0, 10.0, 10.0);
-        assert_eq!(a.union(&b), Rect::new(0.0, -5.0, 15.0, 15.0));
-    }
 
     #[test]
     fn intersection_is_none_when_apart() {

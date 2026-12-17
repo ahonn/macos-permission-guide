@@ -1,8 +1,9 @@
 [package]
 name = "macos-permission-guide"
 version = "0.1.0"
-description = "Guides the user through a macOS privacy grant with a card that follows System Settings."
+description = "Guides the user through a macOS privacy grant with a tray that follows System Settings."
 edition = "2021"
+rust-version = "1.87"
 license = "MIT"
 repository = "https://github.com/ahonn/macos-permission-guide"
 readme = "README.md"
@@ -15,7 +16,13 @@ publish = false
 default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
-[dependencies]
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# Needs the main thread, which the test harness does not give its tests.
+[[test]]
+name = "callbacks"
+harness = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -28,14 +35,13 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "objc2-core-graphics",
   "objc2-quartz-core",
   "NSAccessibility",
+  "NSAccessibilityConstants",
+  "NSAccessibilityProtocols",
   "NSAnimation",
   "NSAnimationContext",
   "NSApplication",
   "NSAttributedString",
-  "NSBezierPath",
   "NSBox",
-  "NSButton",
-  "NSCell",
   "NSColor",
   "NSControl",
   "NSCursor",
@@ -56,7 +62,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSRunningApplication",
   "NSScreen",
   "NSStackView",
-  "NSText",
   "NSTextField",
   "NSUserInterfaceLayout",
   "NSView",
@@ -73,12 +78,10 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 ] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
   "std",
-  "CGColor",
   "CGEvent",
   "CGEventSource",
   "CGEventTypes",
   "CGGeometry",
-  "CGPath",
   "CGWindow",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
@@ -89,24 +92,24 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSBundle",
   "NSDictionary",
   "NSEnumerator",
-  "NSError",
   "NSGeometry",
   "NSLocale",
-  "NSObjCRuntime",
+  "NSProcessInfo",
   "NSString",
   "NSTimer",
   "NSURL",
-  "NSValue",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
   "std",
   "objc2-core-foundation",
   "objc2-core-graphics",
   "CAAnimation",
-  "CABase",
-  "CALayer",
   "CAMediaTiming",
   "CAMediaTimingFunction",
-  "CAShapeLayer",
-  "CATransaction",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "NSDate",
+  "NSRunLoop",
 ] }

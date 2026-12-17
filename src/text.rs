@@ -1,9 +1,9 @@
 //! Fills the host's text with the names System Settings shows.
 //!
-//! The host writes the card in its own language and refers to a control in
-//! System Settings by the key System Settings uses for it, such as
+//! The host writes the tray's text in its own language and refers to a
+//! control in System Settings by the key System Settings uses for it, such as
 //! `Click “{ACCESSIBILITY_ADD_BYPASS}”.` The guide replaces each key with the
-//! label in the language System Settings runs in, so the card names exactly
+//! label in the language System Settings runs in, so the tray names exactly
 //! what the user sees there, even when the two apps use different languages.
 
 use std::collections::HashMap;
@@ -25,7 +25,12 @@ pub const ENGLISH_LABELS: &[(&str, &str)] = &[
     ),
     ("ACCESSIBILITY_DESTINATION_ALLOWED", "Always"),
     ("ACCESSIBILITY_DESTINATION_ASK", "Ask First"),
+    ("ALL_FILES", "Full Disk Access"),
     ("BYPASS_APPROVAL_OK", "OK"),
+    ("FDA_ASK_BYPASS", "Bypass System Protections"),
+    ("FDA_ASK_CHOOSE_FOLDERS", "Choose Folders"),
+    ("FDA_REVIEW_ALLOW", "Turn On Full Disk Access"),
+    ("SCREENANDAUDIOCAPTURE", "Screen & System Audio Recording"),
 ];
 
 /// System Settings' labels by key, with the English labels behind them.
@@ -36,7 +41,7 @@ pub struct Labels {
 
 /// A piece of filled text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Span {
+pub(crate) struct Span {
     pub text: String,
     /// The text is one of System Settings' labels.
     pub label: bool,
@@ -76,8 +81,8 @@ impl Labels {
     }
 
     /// Like [`Labels::fill`], but keeps each label apart from the host's text,
-    /// so the card can show System Settings' words in bold.
-    pub fn spans(&self, template: &str) -> Vec<Span> {
+    /// so the tray can show System Settings' words in bold.
+    pub(crate) fn spans(&self, template: &str) -> Vec<Span> {
         let mut spans = Vec::new();
         let mut plain = String::new();
         let mut rest = template;
@@ -124,7 +129,7 @@ const QUOTES: &[(char, char)] = &[
 /// Removes the quotation marks around each label, for text that sets labels
 /// apart some other way, such as in bold. A mark goes only when both sides of
 /// a pair are there.
-pub fn unquote(mut spans: Vec<Span>) -> Vec<Span> {
+pub(crate) fn unquote(mut spans: Vec<Span>) -> Vec<Span> {
     for i in 1..spans.len().saturating_sub(1) {
         if !spans[i].label || spans[i - 1].label || spans[i + 1].label {
             continue;

@@ -2,11 +2,13 @@
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect};
+use objc2_core_foundation::{
+    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+};
 use objc2_core_graphics::{
-    kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID, CGEvent,
-    CGEventSource, CGEventSourceStateID, CGEventType, CGRectMakeWithDictionaryRepresentation,
-    CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
+    kCGWindowOwnerPID, CGEvent, CGEventSource, CGEventSourceStateID, CGEventType,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 
 use crate::{
@@ -64,6 +66,38 @@ pub struct OwnedWindow {
 /// Window numbers, layers, bounds and owners need no permission. Window names
 /// would need Screen Recording, so they are not read.
 pub fn on_screen() -> Vec<OwnedWindow> {
+    entries().iter().filter_map(|entry| owned(entry)).collect()
+}
+
+/// Whether macOS gives this process the title of another process's normal
+/// window, which takes Screen Recording.
+pub fn sees_other_titles() -> bool {
+    let own = std::process::id() as i32;
+    // SAFETY: a constant string of Core Graphics.
+    let title = unsafe { kCGWindowName };
+    entries().iter().any(|entry| {
+        owned(entry).is_some_and(|w| w.pid != own && w.info.layer == 0)
+            && entry.get(title).is_some_and(|name| {
+                name.downcast_ref::<CFString>()
+                    .is_some_and(|name| !name.to_string().is_empty())
+            })
+    })
+}
+
+fn owned(entry: &CFDictionary<CFString, CFType>) -> Option<OwnedWindow> {
+    // SAFETY: constant strings of Core Graphics.
+    let (pid, id, layer) = unsafe { (kCGWindowOwnerPID, kCGWindowNumber, kCGWindowLayer) };
+    Some(OwnedWindow {
+        pid: number(entry, pid)? as i32,
+        info: WindowInfo {
+            id: number(entry, id)? as u32,
+            layer: number(entry, layer)? as i32,
+            bounds: bounds(entry)?,
+        },
+    })
+}
+
+fn entries() -> Vec<CFRetained<CFDictionary<CFString, CFType>>> {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
@@ -76,19 +110,7 @@ pub fn on_screen() -> Vec<OwnedWindow> {
             list,
         )
     };
-
-    list.iter()
-        .filter_map(|entry| {
-            Some(OwnedWindow {
-                pid: number(&entry, unsafe { kCGWindowOwnerPID })? as i32,
-                info: WindowInfo {
-                    id: number(&entry, unsafe { kCGWindowNumber })? as u32,
-                    layer: number(&entry, unsafe { kCGWindowLayer })? as i32,
-                    bounds: bounds(&entry)?,
-                },
-            })
-        })
-        .collect()
+    list.iter().collect()
 }
 
 /// The windows in `windows` that process `pid` owns.
@@ -105,9 +127,12 @@ fn number(entry: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64>
 }
 
 fn bounds(entry: &CFDictionary<CFString, CFType>) -> Option<Rect> {
+    // SAFETY: a constant string of Core Graphics.
     let value = entry.get(unsafe { kCGWindowBounds })?;
     let dictionary = value.downcast_ref::<CFDictionary>()?;
     let mut rect = CGRect::default();
+    // SAFETY: the dictionary is the one Core Graphics made for a rectangle,
+    // and `rect` outlives the call.
     unsafe { CGRectMakeWithDictionaryRepresentation(Some(dictionary), &mut rect) }.then(|| {
         Rect::new(
             rect.origin.x,
@@ -137,6 +162,13 @@ impl Flip {
         })
     }
 
+    pub fn point_to_quartz(self, point: CGPoint) -> Point {
+        Point {
+            x: point.x,
+            y: self.primary_height - point.y,
+        }
+    }
+
     pub fn to_quartz(self, frame: CGRect) -> Rect {
         Rect::new(
             frame.origin.x,
@@ -148,8 +180,8 @@ impl Flip {
 
     pub fn to_appkit(self, rect: Rect) -> CGRect {
         CGRect::new(
-            objc2_core_foundation::CGPoint::new(rect.x, self.primary_height - rect.y - rect.height),
-            objc2_core_foundation::CGSize::new(rect.width, rect.height),
+            CGPoint::new(rect.x, self.primary_height - rect.y - rect.height),
+            CGSize::new(rect.width, rect.height),
         )
     }
 }

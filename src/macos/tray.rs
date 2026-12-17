@@ -1,10 +1,13 @@
-//! The tray: a floating panel under System Settings' list, before macOS 27.3,
-//! that holds the app for the user to drag into the list.
+//! The tray: a floating panel against the System Settings window of the
+//! current step, with the instruction and the app.
 //!
-//! Its top row is the instruction with a close button. Under it is the app
-//! itself, which drags like a file from Finder: the list takes it as the
-//! app's bundle. Unlike the card, the tray takes clicks, but it never
-//! activates the host, so System Settings stays in front.
+//! Its top row is the instruction with a close button, after a cue that
+//! points at the window the step is about. Under it is the app. Before macOS
+//! 27.3 the app drags like a file from Finder, and the list takes it as the
+//! app's bundle. From macOS 27.3 the user adds the app with the list's +
+//! button, so the app only shows how far along the user is. The tray takes
+//! clicks, but it never activates the host, so System Settings stays in
+//! front.
 
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
@@ -13,9 +16,9 @@ use objc2::{
     MainThreadOnly, Message,
 };
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSBackingStoreType, NSColor, NSCursor, NSDragOperation,
-    NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
-    NSFloatingWindowLevel, NSFont, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
+    NSAccessibility, NSAccessibilityButtonRole, NSAnimatablePropertyContainer, NSBackingStoreType,
+    NSColor, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+    NSDraggingSource, NSEvent, NSFloatingWindowLevel, NSFont, NSFontWeightRegular, NSImage,
     NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation,
     NSPanel, NSResponder, NSStackView, NSTextField, NSView, NSWindowCollectionBehavior,
     NSWindowStyleMask, NSWorkspace,
@@ -25,11 +28,14 @@ use objc2_foundation::{
     NSArray, NSBundle, NSEdgeInsets, NSObject, NSObjectProtocol, NSString, NSURL,
 };
 
-use super::card::{
-    animate, as_view, attributed, background, filled_box, fix_size, fix_width, horizontal_stack,
-    reduce_motion, symbol, vertical_stack,
+use super::views::{
+    animate, as_view, attributed, background, dots, filled_box, fix_size, fix_width,
+    horizontal_stack, pin, reduce_motion, semibold, symbol, vertical_stack, warning,
 };
-use crate::{geometry::Size, text::Span};
+use crate::{geometry::Size, layout::Edge, text::Span};
+
+/// The tray's width when it does not lie along a window as wide as it.
+pub const WIDTH: f64 = 320.0;
 
 const PADDING_X: f64 = 12.0;
 const PADDING_TOP: f64 = 10.0;
@@ -44,8 +50,10 @@ const TILE_INSET: f64 = 6.0;
 const TILE_RADIUS: f64 = 12.0;
 /// The image under the pointer while the app is dragged.
 const DRAG_IMAGE: f64 = 48.0;
-/// Seconds for the tray to fade in.
+/// Seconds for the tray, or a new step's content, to fade in.
 const FADE_SECONDS: f64 = 0.22;
+/// Seconds for the tray to move to a new step's place.
+const MOVE_SECONDS: f64 = 0.3;
 
 /// The app the tray offers: its bundle, or its executable when it does not
 /// run from one.
@@ -70,11 +78,25 @@ impl TrayApp {
     }
 }
 
+/// What the app's tile does.
+pub enum Tile {
+    /// The user drags the app into the list.
+    Drag,
+    /// The app only shows progress: `index` is the current step of `count`.
+    Progress { index: usize, count: usize },
+}
+
 pub struct TrayContent {
     /// The drop did not work: the instruction is a warning.
     pub warning: bool,
+    /// Shown above the instruction in the system's red, for a grant that
+    /// falls short.
+    pub notice: Option<String>,
     pub instruction: Vec<Span>,
     pub reason: Option<String>,
+    /// `None` leaves the tray with the instruction alone, where there is
+    /// little room.
+    pub tile: Option<Tile>,
     /// The close button's accessibility label.
     pub close: String,
     pub width: f64,
@@ -83,8 +105,8 @@ pub struct TrayContent {
 /// What the user did in the tray since it was last asked.
 #[derive(Default)]
 struct Signals {
-    /// A window took the app.
-    dropped: Cell<bool>,
+    /// Where a window took the app, in AppKit coordinates.
+    dropped: Cell<Option<CGPoint>>,
     /// The user closed the tray.
     dismissed: Cell<bool>,
 }
@@ -96,7 +118,12 @@ pub struct Tray {
     app: TrayApp,
     signals: Rc<Signals>,
     size: Size,
+    /// The frame the tray is at or moving to, in AppKit coordinates.
     frame: Cell<Option<CGRect>>,
+    /// The next move goes to a new step's place, so it animates.
+    moved: Cell<bool>,
+    /// The cue before the instruction, unless it is a warning sign.
+    cue: Option<Retained<NSImageView>>,
 }
 
 impl Tray {
@@ -123,7 +150,8 @@ impl Tray {
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(true);
-        // Rust owns the panel; AppKit must not release it again on close.
+        // SAFETY: Rust owns the panel; AppKit must not release it again on
+        // close.
         unsafe { panel.setReleasedWhenClosed(false) };
 
         let stack = vertical_stack(mtm, 8.0);
@@ -146,7 +174,14 @@ impl Tray {
                 height: 100.0,
             },
             frame: Cell::new(None),
+            moved: Cell::new(false),
+            cue: None,
         }
+    }
+
+    /// Names the tray for VoiceOver.
+    pub fn set_title(&self, title: &str) {
+        self.panel.setTitle(&NSString::from_str(title));
     }
 
     pub fn size(&self) -> Size {
@@ -160,20 +195,59 @@ impl Tray {
             view.removeFromSuperview();
         }
         let inner = content.width - PADDING_X * 2.0;
-        self.stack
-            .addArrangedSubview(&self.instruction_row(content, inner));
-        let tile = DragTile::view(mtm, &self.app, self.signals.clone(), inner);
-        self.stack.addArrangedSubview(&tile);
+        if let Some(notice) = &content.notice {
+            self.stack.addArrangedSubview(&warning(mtm, notice, inner));
+        }
+        let (row, cue) = self.instruction_row(content, inner);
+        self.cue = cue;
+        self.stack.addArrangedSubview(&row);
+        let tile = content.tile.as_ref().map(|tile| match *tile {
+            Tile::Drag => DragTile::view(mtm, &self.app, self.signals.clone(), inner),
+            Tile::Progress { index, count } => progress_tile(mtm, &self.app, index, count, inner),
+        });
+        if let Some(tile) = tile {
+            self.stack.addArrangedSubview(&tile);
+        }
 
         let height = self.stack.fittingSize().height.ceil();
         self.size = Size {
             width: content.width,
             height,
         };
+        self.moved.set(true);
+        if self.panel.isVisible() && !reduce_motion() {
+            self.stack.setAlphaValue(0.0);
+            let stack = self.stack.clone();
+            animate(FADE_SECONDS, move || stack.animator().setAlphaValue(1.0));
+        }
     }
 
-    /// The cue, the instruction with its reason, and the close button.
-    fn instruction_row(&self, content: &TrayContent, width: f64) -> Retained<NSStackView> {
+    /// Turns the cue toward the window the tray lies against, from `edge`
+    /// of it.
+    pub fn point(&self, edge: Edge) {
+        let Some(cue) = &self.cue else {
+            return;
+        };
+        let name = match edge {
+            Edge::Below => "arrow.up",
+            Edge::Above => "arrow.down",
+            Edge::Right => "arrow.left",
+            Edge::Left => "arrow.right",
+        };
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(name),
+            None,
+        );
+        cue.setImage(image.as_deref());
+    }
+
+    /// The cue, the instruction with its reason, and the close button. Also
+    /// returns the cue, unless it is a warning sign.
+    fn instruction_row(
+        &self,
+        content: &TrayContent,
+        width: f64,
+    ) -> (Retained<NSStackView>, Option<Retained<NSImageView>>) {
         let mtm = self.mtm;
         let (name, color) = if content.warning {
             (
@@ -185,6 +259,7 @@ impl Tray {
         };
         let cue = symbol(mtm, name, 13.0, &color);
         fix_size(&cue, SIDE_WIDTH, SIDE_WIDTH);
+        let pointing = (!content.warning).then(|| cue.clone());
 
         let text_width = width - (SIDE_WIDTH + ROW_SPACING) * 2.0;
         let text = vertical_stack(mtm, 2.0);
@@ -206,12 +281,13 @@ impl Tray {
         let row = horizontal_stack(mtm, &[&cue, &text, &close], ROW_SPACING);
         row.setAlignment(NSLayoutAttribute::Top);
         fix_width(&row, width);
-        row
+        (row, pointing)
     }
 
-    /// Whether a window took the app since the last call.
-    pub fn take_dropped(&self) -> bool {
-        self.signals.dropped.replace(false)
+    /// Where a window took the app since the last call, in AppKit
+    /// coordinates. It can be any app's window.
+    pub fn take_dropped(&self) -> Option<CGPoint> {
+        self.signals.dropped.take()
     }
 
     /// Whether the user closed the tray since the last call.
@@ -220,12 +296,14 @@ impl Tray {
     }
 
     /// Shows the tray at `frame`, in AppKit coordinates. It fades in when it
-    /// appears, then follows System Settings at once.
+    /// appears and glides to a new step's place; while System Settings moves,
+    /// it follows at once.
     pub fn show(&self, frame: CGRect) {
+        let reduce = reduce_motion();
         if !self.panel.isVisible() {
-            let reduce = reduce_motion();
             self.panel.setFrame_display(frame, true);
             self.frame.set(Some(frame));
+            self.moved.set(false);
             self.panel.setAlphaValue(if reduce { 1.0 } else { 0.0 });
             self.panel.orderFrontRegardless();
             if !reduce {
@@ -234,7 +312,15 @@ impl Tray {
             }
             return;
         }
-        if self.frame.replace(Some(frame)) != Some(frame) {
+        if self.frame.replace(Some(frame)) == Some(frame) {
+            return;
+        }
+        if self.moved.replace(false) && !reduce {
+            let panel = self.panel.clone();
+            animate(MOVE_SECONDS, move || {
+                panel.animator().setFrame_display(frame, true);
+            });
+        } else {
             self.panel.setFrame_display(frame, true);
         }
     }
@@ -276,6 +362,7 @@ define_class!(
 
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: CGPoint) -> Option<Retained<NSView>> {
+            // SAFETY: NSView's own method, with its signature.
             let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
             hit.map(|_| Retained::into_super(self.retain()))
         }
@@ -290,6 +377,13 @@ define_class!(
                 self.ivars().signals.dismissed.set(true);
             }
         }
+
+        /// VoiceOver presses the button through this, not the mouse.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            self.ivars().signals.dismissed.set(true);
+            true
+        }
     }
 
     unsafe impl NSObjectProtocol for CloseButton {}
@@ -298,7 +392,12 @@ define_class!(
 impl CloseButton {
     fn view(mtm: MainThreadMarker, label: &str, signals: Rc<Signals>) -> Retained<NSView> {
         let this = mtm.alloc::<Self>().set_ivars(CloseIvars { signals });
+        // SAFETY: NSView's `init`, on an object whose ivars are set.
         let button: Retained<Self> = unsafe { msg_send![super(this), init] };
+        button.setAccessibilityElement(true);
+        // SAFETY: a constant string of AppKit.
+        button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        button.setAccessibilityLabel(Some(&NSString::from_str(label)));
         button.setTranslatesAutoresizingMaskIntoConstraints(false);
         fix_size(&button, SIDE_WIDTH, SIDE_WIDTH);
 
@@ -306,14 +405,16 @@ impl CloseButton {
         image.setImage(
             NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 &NSString::from_str("xmark.circle.fill"),
-                Some(&NSString::from_str(label)),
+                None,
             )
             .as_deref(),
         );
+        // The button speaks for its image.
+        image.setAccessibilityElement(false);
+        // SAFETY: a constant of AppKit.
+        let regular = unsafe { NSFontWeightRegular };
         image.setSymbolConfiguration(Some(
-            &NSImageSymbolConfiguration::configurationWithPointSize_weight(14.0, unsafe {
-                NSFontWeightRegular
-            }),
+            &NSImageSymbolConfiguration::configurationWithPointSize_weight(14.0, regular),
         ));
         image.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
         image.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -350,6 +451,7 @@ define_class!(
 
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: CGPoint) -> Option<Retained<NSView>> {
+            // SAFETY: NSView's own method, with its signature.
             let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
             hit.map(|_| Retained::into_super(self.retain()))
         }
@@ -391,9 +493,11 @@ define_class!(
         }
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-        fn ended(&self, _session: &NSDraggingSession, _at: CGPoint, operation: NSDragOperation) {
+        fn ended(&self, session: &NSDraggingSession, _at: CGPoint, operation: NSDragOperation) {
             if operation != NSDragOperation::None {
-                self.ivars().signals.dropped.set(true);
+                // The pointer decides which window takes the drop.
+                let at = session.draggingLocation();
+                self.ivars().signals.dropped.set(Some(at));
             }
         }
     }
@@ -414,40 +518,12 @@ impl DragTile {
             signals,
             dragging: Cell::new(false),
         });
+        // SAFETY: NSView's `init`, on an object whose ivars are set.
         let tile: Retained<Self> = unsafe { msg_send![super(this), init] };
-        tile.setTranslatesAutoresizingMaskIntoConstraints(false);
-        fix_size(&tile, width, TILE_HEIGHT);
-
-        let fill = filled_box(mtm, &NSColor::controlBackgroundColor(), TILE_RADIUS);
-        fill.setBorderWidth(0.5);
-        fill.setBorderColor(&NSColor::separatorColor());
-
-        let image = NSImageView::new(mtm);
-        image.setImage(Some(&icon));
-        fix_size(&image, TILE_ICON, TILE_ICON);
-        let name = NSTextField::labelWithString(&NSString::from_str(&app.name), mtm);
-        name.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, unsafe {
-            NSFontWeightSemibold
-        })));
-        name.setContentHuggingPriority_forOrientation(
-            1.0,
-            NSLayoutConstraintOrientation::Horizontal,
-        );
         let hand = symbol(mtm, "hand.draw", 14.0, &NSColor::secondaryLabelColor());
-        let row = horizontal_stack(mtm, &[&image, &name, &hand], 10.0);
-        row.setEdgeInsets(NSEdgeInsets {
-            top: 0.0,
-            left: TILE_INSET,
-            bottom: 0.0,
-            right: TILE_INSET + 4.0,
-        });
-
-        for view in [as_view(&fill), as_view(&row)] {
-            view.setTranslatesAutoresizingMaskIntoConstraints(false);
-            tile.addSubview(&view);
-            pin(&view, &tile);
-        }
-        Retained::into_super(tile)
+        let tile = Retained::into_super(tile);
+        fill_tile(mtm, &tile, &icon, &app.name, &hand, width);
+        tile
     }
 
     fn begin_drag(&self, event: &NSEvent) {
@@ -459,6 +535,7 @@ impl DragTile {
             CGPoint::new(at.x - DRAG_IMAGE / 2.0, at.y - DRAG_IMAGE / 2.0),
             CGSize::new(DRAG_IMAGE, DRAG_IMAGE),
         );
+        // SAFETY: an image is valid dragging contents.
         unsafe { item.setDraggingFrame_contents(frame, Some(&ivars.icon)) };
         let items = NSArray::from_retained_slice(&[item]);
         let session = self.beginDraggingSessionWithItems_event_source(
@@ -470,22 +547,67 @@ impl DragTile {
     }
 }
 
+/// The app's tile from macOS 27.3: the app and the progress dots.
+fn progress_tile(
+    mtm: MainThreadMarker,
+    app: &TrayApp,
+    index: usize,
+    count: usize,
+    width: f64,
+) -> Retained<NSView> {
+    let icon = NSWorkspace::sharedWorkspace()
+        .iconForFile(&NSString::from_str(&app.path.to_string_lossy()));
+    let tile = NSView::new(mtm);
+    fill_tile(
+        mtm,
+        &tile,
+        &icon,
+        &app.name,
+        &dots(mtm, index, count),
+        width,
+    );
+    tile
+}
+
+/// Lays out a tile: a rounded fill with the app's icon and name, and
+/// `trailing` at the far end.
+fn fill_tile(
+    mtm: MainThreadMarker,
+    tile: &NSView,
+    icon: &NSImage,
+    name: &str,
+    trailing: &NSView,
+    width: f64,
+) {
+    tile.setTranslatesAutoresizingMaskIntoConstraints(false);
+    fix_size(tile, width, TILE_HEIGHT);
+
+    let fill = filled_box(mtm, &NSColor::controlBackgroundColor(), TILE_RADIUS);
+    fill.setBorderWidth(0.5);
+    fill.setBorderColor(&NSColor::separatorColor());
+
+    let image = NSImageView::new(mtm);
+    image.setImage(Some(icon));
+    fix_size(&image, TILE_ICON, TILE_ICON);
+    let name = NSTextField::labelWithString(&NSString::from_str(name), mtm);
+    name.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, semibold())));
+    name.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    let row = horizontal_stack(mtm, &[&image, &name, trailing], 10.0);
+    row.setEdgeInsets(NSEdgeInsets {
+        top: 0.0,
+        left: TILE_INSET,
+        bottom: 0.0,
+        right: TILE_INSET + 4.0,
+    });
+
+    for view in [as_view(&fill), as_view(&row)] {
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        tile.addSubview(&view);
+        pin(&view, tile);
+    }
+}
+
 fn contains(rect: CGRect, point: CGPoint) -> bool {
     (rect.origin.x..=rect.origin.x + rect.size.width).contains(&point.x)
         && (rect.origin.y..=rect.origin.y + rect.size.height).contains(&point.y)
-}
-
-fn pin(view: &NSView, to: &NSView) {
-    view.leadingAnchor()
-        .constraintEqualToAnchor(&to.leadingAnchor())
-        .setActive(true);
-    view.trailingAnchor()
-        .constraintEqualToAnchor(&to.trailingAnchor())
-        .setActive(true);
-    view.topAnchor()
-        .constraintEqualToAnchor(&to.topAnchor())
-        .setActive(true);
-    view.bottomAnchor()
-        .constraintEqualToAnchor(&to.bottomAnchor())
-        .setActive(true);
 }

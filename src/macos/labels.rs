@@ -22,6 +22,8 @@ fn read() -> Option<HashMap<String, String>> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(LOCTABLE));
     // A loctable is a property list keyed by locale, each holding a strings table.
     let table: Retained<NSDictionary<NSString, NSObject>> =
+        // SAFETY: a loctable's keys are strings, and each value is downcast
+        // before use.
         unsafe { NSDictionary::dictionaryWithContentsOfURL_error(&url) }.ok()?;
 
     let locales = table.allKeys();

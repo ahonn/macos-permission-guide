@@ -2,13 +2,13 @@
 //! its sheets and password prompt, and every menu or panel above the normal
 //! window layer, each time they change.
 //!
-//! Run with `cargo run -p macos-permission-guide --example record`, then walk
+//! Run with `cargo run --example record`, then walk
 //! through a grant. Each line is `elapsed_ms owner pid layer id x,y wxh`.
 //! Window titles need Screen Recording, so they are not read: the lines show
 //! only what the guide itself can see. With `RECORD_SHOTS` set to a folder,
 //! it also saves a screenshot at each change, named by the elapsed time.
 //! With `RECORD_IGNORE` set to the host app's name, the host's own windows,
-//! such as the card, are left out.
+//! such as the tray, are left out.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -48,13 +48,23 @@ fn main() {
                 objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>>,
             >(list)
         };
+        // SAFETY: constant strings of Core Graphics.
+        let (owner_name, owner_pid, window_layer, window_number, window_bounds) = unsafe {
+            (
+                kCGWindowOwnerName,
+                kCGWindowOwnerPID,
+                kCGWindowLayer,
+                kCGWindowNumber,
+                kCGWindowBounds,
+            )
+        };
         let mut lines = Vec::new();
         for entry in list.iter() {
             let owner = entry
-                .get(unsafe { kCGWindowOwnerName })
+                .get(owner_name)
                 .and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()))
                 .unwrap_or_default();
-            let layer = number(&entry, unsafe { kCGWindowLayer }).unwrap_or(0);
+            let layer = number(&entry, window_layer).unwrap_or(0);
             // Layer 25 holds the menu bar's status items, which change on
             // their own.
             let ignored = ignore.is_some_and(|name| owner.starts_with(name));
@@ -64,20 +74,20 @@ fn main() {
                 continue;
             }
             let mut rect = CGRect::default();
-            let has_bounds = entry
-                .get(unsafe { kCGWindowBounds })
-                .and_then(|v| v.downcast_ref::<CFDictionary>().map(|d| d as *const _))
-                .is_some_and(|d| unsafe {
-                    CGRectMakeWithDictionaryRepresentation(Some(&*d), &mut rect)
-                });
+            let has_bounds = entry.get(window_bounds).is_some_and(|value| {
+                let bounds = value.downcast_ref::<CFDictionary>();
+                // SAFETY: the dictionary is the one Core Graphics made
+                // for a rectangle, and `rect` outlives the call.
+                unsafe { CGRectMakeWithDictionaryRepresentation(bounds, &mut rect) }
+            });
             if !has_bounds {
                 continue;
             }
             lines.push(format!(
                 "{owner} {} {} {} {},{} {}x{}",
-                number(&entry, unsafe { kCGWindowOwnerPID }).unwrap_or(-1),
+                number(&entry, owner_pid).unwrap_or(-1),
                 layer,
-                number(&entry, unsafe { kCGWindowNumber }).unwrap_or(-1),
+                number(&entry, window_number).unwrap_or(-1),
                 rect.origin.x,
                 rect.origin.y,
                 rect.size.width,

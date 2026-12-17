@@ -22,33 +22,15 @@ pub enum SettingsState {
     /// Running without a window on screen: closed, minimized, hidden, or on
     /// another Space.
     Offscreen,
-    /// Only the main window.
-    Main {
-        window: Rect,
-    },
-    /// The main window and at least one more, such as a sheet or the app
-    /// picker. `extent` covers all of them, since a sheet can reach past the
-    /// main window.
-    Busy {
-        window: Rect,
-        extent: Rect,
-    },
+    /// On screen, with its main window here.
+    Shown(Rect),
 }
 
 impl SettingsState {
-    /// The area the card must stay clear of, if System Settings is on screen.
-    pub fn extent(&self) -> Option<Rect> {
-        match self {
-            SettingsState::Main { window } => Some(*window),
-            SettingsState::Busy { extent, .. } => Some(*extent),
-            SettingsState::NotRunning | SettingsState::Offscreen => None,
-        }
-    }
-
     /// System Settings' main window, if it is on screen.
     pub fn window(&self) -> Option<Rect> {
         match self {
-            SettingsState::Main { window } | SettingsState::Busy { window, .. } => Some(*window),
+            SettingsState::Shown(window) => Some(*window),
             SettingsState::NotRunning | SettingsState::Offscreen => None,
         }
     }
@@ -77,8 +59,6 @@ impl SettingsWindows {
         Self::default()
     }
 
-    /// `windows` is `None` when System Settings is not running, and otherwise
-    /// lists its on-screen windows in any order.
     /// The content windows besides the main one, as of the last
     /// [`SettingsWindows::classify`]: dialogs, sheets and the password prompt.
     pub fn dialogs(&self, windows: &[WindowInfo]) -> Vec<WindowInfo> {
@@ -89,6 +69,8 @@ impl SettingsWindows {
             .collect()
     }
 
+    /// `windows` is `None` when System Settings is not running, and otherwise
+    /// lists its on-screen windows in any order.
     pub fn classify(&mut self, windows: Option<&[WindowInfo]>) -> SettingsState {
         let Some(windows) = windows else {
             self.main_id = None;
@@ -110,23 +92,7 @@ impl SettingsWindows {
             return SettingsState::Offscreen;
         };
         self.main_id = Some(main.id);
-
-        let extent = content
-            .iter()
-            .filter(|w| w.id != main.id)
-            .fold(None, |extent: Option<Rect>, w| {
-                Some(extent.map_or(w.bounds, |e| e.union(&w.bounds)))
-            });
-
-        match extent {
-            None => SettingsState::Main {
-                window: main.bounds,
-            },
-            Some(others) => SettingsState::Busy {
-                window: main.bounds,
-                extent: main.bounds.union(&others),
-            },
-        }
+        SettingsState::Shown(main.bounds)
     }
 }
 
@@ -172,25 +138,17 @@ mod tests {
     fn a_single_window_is_the_main_window() {
         let mut windows = SettingsWindows::new();
         let state = windows.classify(Some(&[window(1, 0, 100.0, 100.0, 700.0, 600.0)]));
-        assert_eq!(state, SettingsState::Main { window: MAIN });
+        assert_eq!(state, SettingsState::Shown(MAIN));
     }
 
     #[test]
-    fn a_sheet_makes_it_busy_and_widens_the_extent() {
+    fn a_sheet_larger_than_the_main_window_is_a_dialog() {
         let mut windows = SettingsWindows::new();
         windows.classify(Some(&[window(1, 0, 100.0, 100.0, 700.0, 600.0)]));
-        // A sheet taller than the main window keeps the main window known.
-        let state = windows.classify(Some(&[
-            window(1, 0, 100.0, 100.0, 700.0, 600.0),
-            window(9, 0, 150.0, 128.0, 600.0, 800.0),
-        ]));
-        assert_eq!(
-            state,
-            SettingsState::Busy {
-                window: MAIN,
-                extent: Rect::new(100.0, 100.0, 700.0, 828.0),
-            }
-        );
+        let sheet = window(9, 0, 150.0, 128.0, 600.0, 800.0);
+        let shown = [window(1, 0, 100.0, 100.0, 700.0, 600.0), sheet];
+        assert_eq!(windows.classify(Some(&shown)), SettingsState::Shown(MAIN));
+        assert_eq!(windows.dialogs(&shown), [sheet]);
     }
 
     #[test]
@@ -200,16 +158,8 @@ mod tests {
         let state = windows.classify(Some(&[window(5, 0, 0.0, 0.0, 700.0, 600.0)]));
         assert_eq!(
             state,
-            SettingsState::Main {
-                window: Rect::new(0.0, 0.0, 700.0, 600.0)
-            }
+            SettingsState::Shown(Rect::new(0.0, 0.0, 700.0, 600.0))
         );
         assert_eq!(windows.main_id, Some(5));
-    }
-
-    #[test]
-    fn extent_is_none_off_screen() {
-        assert_eq!(SettingsState::Offscreen.extent(), None);
-        assert_eq!(SettingsState::Main { window: MAIN }.extent(), Some(MAIN));
     }
 }
