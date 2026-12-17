@@ -1,0 +1,97 @@
+[package]
+name = "macos-permission-guide"
+version = "0.1.0"
+description = "Guides the user through a macOS privacy grant with a card that follows System Settings."
+edition = "2021"
+publish = false
+
+[dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "libc",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "objc2-quartz-core",
+  "NSAccessibility",
+  "NSAnimation",
+  "NSAnimationContext",
+  "NSApplication",
+  "NSAttributedString",
+  "NSBezierPath",
+  "NSBox",
+  "NSButton",
+  "NSCell",
+  "NSColor",
+  "NSControl",
+  "NSFont",
+  "NSFontDescriptor",
+  "NSGraphics",
+  "NSImage",
+  "NSImageView",
+  "NSLayoutAnchor",
+  "NSLayoutConstraint",
+  "NSPanel",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSScreen",
+  "NSStackView",
+  "NSSwitch",
+  "NSText",
+  "NSTextField",
+  "NSUserInterfaceLayout",
+  "NSView",
+  "NSWindow",
+  "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CFArray",
+  "CFCGTypes",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CGColor",
+  "CGEvent",
+  "CGEventSource",
+  "CGEventTypes",
+  "CGGeometry",
+  "CGPath",
+  "CGWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "NSArray",
+  "NSAttributedString",
+  "NSBundle",
+  "NSDictionary",
+  "NSEnumerator",
+  "NSError",
+  "NSGeometry",
+  "NSLocale",
+  "NSObjCRuntime",
+  "NSString",
+  "NSTimer",
+  "NSURL",
+  "NSValue",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "CAAnimation",
+  "CABase",
+  "CALayer",
+  "CAMediaTiming",
+  "CAMediaTimingFunction",
+  "CAShapeLayer",
+  "CATransaction",
+] }

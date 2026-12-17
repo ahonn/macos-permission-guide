@@ -1,0 +1,114 @@
+//! Prints the on-screen windows of System Settings, the processes that show
+//! its sheets and password prompt, and every menu or panel above the normal
+//! window layer, each time they change.
+//!
+//! Run with `cargo run -p macos-permission-guide --example record`, then walk
+//! through a grant. Each line is `elapsed_ms owner pid layer id x,y wxh`.
+//! Window titles need Screen Recording, so they are not read: the lines show
+//! only what the guide itself can see. With `RECORD_SHOTS` set to a folder,
+//! it also saves a screenshot at each change, named by the elapsed time.
+
+#[cfg(target_os = "macos")]
+fn main() {
+    use std::{
+        thread::sleep,
+        time::{Duration, Instant},
+    };
+
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect};
+    use objc2_core_graphics::{
+        kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerName,
+        kCGWindowOwnerPID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+        CGWindowListOption,
+    };
+
+    /// Processes that draw parts of the grant flow.
+    const OWNERS: [&str; 4] = [
+        "System Settings",
+        "SecurityAgent",
+        "coreautha",
+        "UserNotificationCenter",
+    ];
+
+    fn number(entry: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> {
+        entry.get(key)?.downcast_ref::<CFNumber>()?.as_i64()
+    }
+
+    fn snapshot() -> Vec<String> {
+        let options =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+            return Vec::new();
+        };
+        // SAFETY: the list holds dictionaries keyed by strings.
+        let list = unsafe {
+            CFRetained::cast_unchecked::<
+                objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>>,
+            >(list)
+        };
+        let mut lines = Vec::new();
+        for entry in list.iter() {
+            let owner = entry
+                .get(unsafe { kCGWindowOwnerName })
+                .and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            let layer = number(&entry, unsafe { kCGWindowLayer }).unwrap_or(0);
+            // Layer 25 holds the menu bar's status items, which change on
+            // their own; the card is Badgeify's own window.
+            let wanted = OWNERS.contains(&owner.as_str())
+                || (layer != 0 && layer != 25 && !owner.starts_with("Badgeify"));
+            if !wanted || owner == "Window Server" {
+                continue;
+            }
+            let mut rect = CGRect::default();
+            let has_bounds = entry
+                .get(unsafe { kCGWindowBounds })
+                .and_then(|v| v.downcast_ref::<CFDictionary>().map(|d| d as *const _))
+                .is_some_and(|d| unsafe {
+                    CGRectMakeWithDictionaryRepresentation(Some(&*d), &mut rect)
+                });
+            if !has_bounds {
+                continue;
+            }
+            lines.push(format!(
+                "{owner} {} {} {} {},{} {}x{}",
+                number(&entry, unsafe { kCGWindowOwnerPID }).unwrap_or(-1),
+                layer,
+                number(&entry, unsafe { kCGWindowNumber }).unwrap_or(-1),
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height,
+            ));
+        }
+        lines
+    }
+
+    let seconds: u64 = std::env::var("RECORD_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let shots = std::env::var("RECORD_SHOTS").ok();
+    let start = Instant::now();
+    let mut last = Vec::new();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let now = snapshot();
+        if now != last {
+            let ms = start.elapsed().as_millis();
+            println!("--- {ms}");
+            for line in &now {
+                println!("{ms} {line}");
+            }
+            if let Some(folder) = &shots {
+                let _ = std::process::Command::new("screencapture")
+                    .args(["-x", "-t", "jpg", &format!("{folder}/{ms:06}.jpg")])
+                    .status();
+            }
+            last = now;
+        }
+        sleep(Duration::from_millis(150));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
